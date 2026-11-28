@@ -95,6 +95,8 @@ electronic-load-host
 
 实时捕获仍可保存原始 `.drpd` 文件，并可单独开启实时 CSV。标记与备注按会话、帧序号保存，随 CSV 或 JSON 导出。历史会话可按条件分页查询并打开到指定原始帧。 [第四阶段验收报告](docs/phase4/P4_ACCEPTANCE_REPORT.md)
 
+「历史日志」中的「会话包」可导入或导出 `.drpd-session`，在另一台电脑恢复原始报文、模拟采样和标注。数据库菜单提供空间统计、完整性检查、备份与恢复。恢复会替换当前历史库，软件会先保存恢复前的副本。 [会话包规范](docs/phase4/P4_SESSION_PACKAGE_SPEC.md) · [V1.1 验收报告](docs/phase4/P4_FINAL_ACCEPTANCE_REPORT.md)
+
 - [工作区界面和操作规则](docs/phase3/P3_WORKSPACE_DESIGN.md)
 - [第三阶段验收报告](docs/phase3/DRPD_第三阶段验收报告.md)
 

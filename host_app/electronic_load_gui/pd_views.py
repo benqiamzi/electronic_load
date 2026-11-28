@@ -103,7 +103,10 @@ class CaptureTableModel(QAbstractTableModel):
         return self.annotations.get((event.session_id, event.session_index), Annotation())
 
     def update_annotations(self, session, values):
+        visible = {event.session_index for event in self.rows if event.session_id == session}
         for index, annotation in values.items():
+            if index not in visible:
+                continue
             key = (session, index)
             if annotation.flagged or annotation.note:
                 self.annotations[key] = annotation
@@ -111,6 +114,12 @@ class CaptureTableModel(QAbstractTableModel):
                 self.annotations.pop(key, None)
         if self.rows:
             self.dataChanged.emit(self.index(0, 12), self.index(len(self.rows) - 1, 12))
+
+    def clear_annotations(self):
+        if self.annotations:
+            self.annotations.clear()
+            if self.rows:
+                self.dataChanged.emit(self.index(0, 12), self.index(len(self.rows) - 1, 12))
 
     @staticmethod
     def _cost(event: AnalysisEvent) -> int:

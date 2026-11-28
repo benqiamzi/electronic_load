@@ -20,12 +20,13 @@ from .services.log_service import Annotation
 from .services.replay_service import ReplayService, ReplayState
 from .services.telemetry_service import TelemetryState
 from .telemetry_views import MeasurementPage
+from .sink_views import SinkCapabilitiesPage
 from .theme import PLACEHOLDER, set_tone
 from .timestrip import Timestrip
 
 
 _NAV = ("设备连接", "实时捕获", "协议分析", "PDO/RDO", "VDM/VDO", "Extended/EPR", "诊断", "离线回放",
-        "电量与波形", "Timestrip", "历史日志")
+        "电量与波形", "Timestrip", "历史日志", "Sink PDO")
 _DETAIL_TABS = {2: 0, 3: 2, 4: 3, 5: 4, 6: 5}
 _REPLAY_TEXT = {"idle": "尚未打开文件", "ready": "就绪", "playing": "回放中", "paused": "已暂停",
                 "ended": "回放完成", "error": "文件错误"}
@@ -82,7 +83,9 @@ class UsbPdWorkspace(QWidget):
         self._log_path = history_dir / "drpd-history.sqlite3"
         self._history_files = set()
         self._history_frame = None
+        self._history_restoring = False
         self._replay_generation = 0
+        self._annotation_generation = 0
         self._stream_path = ""
         self._port_reserved = port_reserved
         factory = {"device_factory": device_factory} if device_factory else {}
@@ -146,6 +149,8 @@ class UsbPdWorkspace(QWidget):
         self.history = HistoryPage(lambda: self.device.state.capture != "idle", self._history_replay_path)
         self.history.request.connect(self._request_history)
         self.pages.addWidget(self.history)
+        self.sink_pdos = SinkCapabilitiesPage(self.device)
+        self.pages.addWidget(self.sink_pdos)
         outer.addWidget(self.pages, 1)
         self.navigation.currentRowChanged.connect(self._navigate)
 
@@ -261,6 +266,7 @@ class UsbPdWorkspace(QWidget):
         self.timestrip.selected.connect(self._select_timeline_frame)
         self.timestrip.range_selected.connect(self._filter_timeline_range)
         self.timestrip.samples_requested.connect(self._timeline_samples)
+        self.timestrip.sample_bounds_requested.connect(self._timeline_sample_bounds)
         split.setChildrenCollapsible(False)
         split.addWidget(self.table)
         split.addWidget(self.details)
@@ -324,10 +330,9 @@ class UsbPdWorkspace(QWidget):
         self.layout_button.setText("布局")
         self.layout_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(self.layout_button)
-        self._detail_action = menu.addAction("显示报文详情")
-        self._detail_action.setCheckable(True)
-        self._detail_action.setChecked(self.settings.value("pd/layout-v1/details", True, type=bool))
-        self._detail_action.toggled.connect(self._show_details)
+        self._list_action = self._pane_action(menu, "显示报文列表", "list")
+        self._detail_action = self._pane_action(menu, "显示报文详情", "details")
+        self._timeline_action = self._pane_action(menu, "显示 Timestrip", "timeline")
         menu.addAction("恢复默认", self._reset_analyzer_layout)
         self.layout_button.setMenu(menu)
         third.addWidget(self.layout_button)
@@ -337,6 +342,13 @@ class UsbPdWorkspace(QWidget):
         filters.addLayout(second)
         filters.addLayout(third)
         return filters
+
+    def _pane_action(self, menu, label, key):
+        action = menu.addAction(label)
+        action.setCheckable(True)
+        action.setChecked(self.settings.value(f"pd/layout-v1/{key}", True, type=bool))
+        action.toggled.connect(lambda visible: self._show_analyzer_pane(key, visible))
+        return action
 
     def _export_menu(self, dataset: str) -> QToolButton:
         button = QToolButton()
@@ -358,12 +370,13 @@ class UsbPdWorkspace(QWidget):
         if row < 0:
             return
         self.settings.setValue("pd/page", row)
-        self.pages.setCurrentIndex({8: 2, 10: 3}.get(row, int(row != 0)))
+        self.pages.setCurrentIndex({8: 2, 10: 3, 11: 4}.get(row, int(row != 0)))
         if row == 10:
             self.history.refresh()
-        if row in (0, 8, 10):
+        if row in (0, 8, 10, 11):
             return
-        self.timestrip.setVisible(row == 9)
+        self.timestrip.setVisible(row == 9 and self._timeline_action.isChecked())
+        self.table.setVisible(self._list_action.isChecked())
         self.details.setVisible(self._detail_action.isChecked())
         self._restore_analyzer_layout()
         if row == 9:
@@ -390,14 +403,21 @@ class UsbPdWorkspace(QWidget):
         else:
             self.analyzer_split.setSizes(default)
 
-    def _show_details(self, visible):
-        self.settings.setValue("pd/layout-v1/details", visible)
-        self.details.setVisible(visible)
+    def _show_analyzer_pane(self, key, visible):
+        self.settings.setValue(f"pd/layout-v1/{key}", visible)
+        if key == "timeline":
+            self.timestrip.setVisible(visible and self.navigation.currentRow() == 9)
+            if visible:
+                self._refresh_timeline()
+        else:
+            {"list": self.table, "details": self.details}[key].setVisible(visible)
 
     def _reset_analyzer_layout(self):
-        for key in ("timestrip-split", "message-split", "details"):
+        for key in ("timestrip-split", "message-split"):
             self.settings.remove("pd/layout-v1/" + key)
-        self._detail_action.setChecked(True)
+        for key, action in (("list", self._list_action), ("details", self._detail_action), ("timeline", self._timeline_action)):
+            action.setChecked(True)
+            self.settings.remove(f"pd/layout-v1/{key}")
         self._restore_analyzer_layout()
 
     def _show_dataset(self, dataset: str) -> None:
@@ -537,7 +557,7 @@ class UsbPdWorkspace(QWidget):
         self.role_button.setText("正在读回角色…" if state.role_changing else f"切换到 {target}…")
         self.role_button.setEnabled(connected and not active and state.device_capture is False
                                     and bool(state.role) and not state.role_changing)
-        self.go.setEnabled(connected and not active and not state.role_changing)
+        self.go.setEnabled(connected and not active and not state.role_changing and not self._history_restoring)
         self.stream_button.setEnabled(connected)
         self.halt.setEnabled(state.capture in ("running", "starting"))
         self.query.setEnabled(state.capture == "running" and state.sink_state == "PE_SNK_READY")
@@ -617,13 +637,7 @@ class UsbPdWorkspace(QWidget):
     def _append(self, model, batch, dataset: str) -> None:
         model.append(batch)
         if dataset == "replay":
-            ranges = {}
-            for event in batch:
-                if len(event.session_id) == 32:
-                    begin, _ = ranges.get(event.session_id, (event.session_index, event.session_index))
-                    ranges[event.session_id] = (begin, event.session_index)
-            for session, (begin, end) in ranges.items():
-                self._request_history("annotations", (self._replay_generation, session), (session, begin, end))
+            self._load_annotations(dataset, batch)
         if self._dataset == dataset:
             if self._follow and not self.table.currentIndex().isValid():
                 self.table.scrollToBottom()
@@ -632,6 +646,26 @@ class UsbPdWorkspace(QWidget):
                 frame, self._history_frame = self._history_frame, None
                 self._select_timeline_frame(frame)
             self._refresh_timeline()
+
+    def _load_annotations(self, dataset, events):
+        ranges = {}
+        for event in events:
+            if len(event.session_id) == 32:
+                begin, _ = ranges.get(event.session_id, (event.session_index, event.session_index))
+                ranges[event.session_id] = (begin, event.session_index)
+        replay_generation = self._replay_generation if dataset == "replay" else None
+        for session, (begin, end) in ranges.items():
+            token = (self._annotation_generation, replay_generation, dataset, session)
+            self._request_history("annotations", token, (session, begin, end))
+
+    def _refresh_history_cache(self):
+        self._annotation_generation += 1
+        for dataset, model in (("live", self.live_model), ("replay", self.replay_model)):
+            model.clear_annotations()
+            self._load_annotations(dataset, model.rows)
+        self._apply_filter()
+        self._update_annotation_buttons(self._current_event())
+        self.timestrip.invalidate_archive()
 
     def _hide_rows(self) -> None:
         self.live_model.clear(display_only=True)
@@ -685,21 +719,26 @@ class UsbPdWorkspace(QWidget):
 
     def _choose_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "打开 PD 捕获", str(self.settings.value("pd/open_dir", "")),
-                                              "捕获文件 (*.drpd *.json *.hex *.txt);;所有文件 (*)")
+                                              "捕获文件 (*.drpd *.drpd-session *.json *.hex *.txt);;所有文件 (*)")
         if path:
             self.open_capture(Path(path))
 
     def open_capture(self, path: Path, *, frame: int | None = None) -> None:
         if self._closing:
             return
+        if path.suffix.casefold() == ".drpd-session":
+            self.navigation.setCurrentRow(10)
+            self.history.import_session(path)
+            return
         self._ensure_file_worker()
         self._history_frame = frame
-        if frame is None:
+        if frame is None and path not in self._history_files:
             self.settings.setValue("pd/open_dir", str(path.parent))
         self.navigation.setCurrentRow(7)
         self._load_file.emit(path)
         if frame is not None:
             self.navigation.setCurrentRow(9)
+            self._clear_filters()
             self._seek_frame.emit(frame)
 
     @Slot(object)
@@ -712,8 +751,10 @@ class UsbPdWorkspace(QWidget):
         self._refresh_timeline()
 
     def _refresh_timeline(self):
-        if self.navigation.currentRow() == 9:
-            self.timestrip.update_records(self.filter.sourceModel().rows, self._dataset, self._current_event())
+        if self.navigation.currentRow() == 9 and self._timeline_action.isChecked():
+            session = (self._replay.metadata or {}).get("session_id", "") if self._dataset == "replay" else ""
+            self.timestrip.update_records(self.filter.sourceModel().rows, self._dataset, self._current_event(),
+                                          session if isinstance(session, str) else "")
 
     def _current_event(self):
         return self.table.currentIndex().data(CaptureTableModel.EventRole)
@@ -724,9 +765,8 @@ class UsbPdWorkspace(QWidget):
             if event.index == frame:
                 target = self.filter.mapFromSource(model.index(row, 0))
                 if not target.isValid():
-                    self._clear_filters()
-                    target = self.filter.mapFromSource(model.index(row, 0))
-                if target.isValid():
+                    self._notice("报文被当前条件筛选隐藏")
+                else:
                     self.table.setCurrentIndex(target)
                     self.table.scrollTo(target)
                 break
@@ -739,8 +779,17 @@ class UsbPdWorkspace(QWidget):
     def _timeline_samples(self, session, start, end):
         self._request_history("samples", (session, (start, end)), (session, start, end))
 
+    def _timeline_sample_bounds(self, session):
+        self._request_history("sample_bounds", session, session)
+
     def _request_history(self, action, token, params):
         if not self._closing:
+            if action in ("storage_restore", "session_import"):
+                if self._history_restoring or self.device.state.capture != "idle":
+                    self.history.result(action, token, None, "请先停止捕获和其他恢复操作")
+                    return
+                self._history_restoring = True
+                self._device_changed(self.device.state)
             self._ensure_file_worker()
             self._history_request.emit(self._log_path, action, token, params)
 
@@ -752,19 +801,36 @@ class UsbPdWorkspace(QWidget):
         return path
 
     def _history_result(self, action, token, result, error):
+        if action in ("storage_restore", "session_import"):
+            self._history_restoring = False
+            self._device_changed(self.device.state)
         self.history.result(action, token, result, error)
         if error:
-            if action not in ("sessions", "query", "remove", "replay"):
+            if action not in ("sessions", "query", "remove", "replay", "session_import", "session_export",
+                              "storage_check", "storage_backup", "storage_restore"):
                 self._notice(error)
             return
         if action == "samples":
             session, key = token
             self.timestrip.set_archived_samples(session, key, result)
+        elif action == "sample_bounds":
+            self.timestrip.set_archived_bounds(token, result)
         elif action == "replay":
             self.open_capture(result, frame=token)
-        elif action == "annotations" and token[0] == self._replay_generation:
-            self.replay_model.update_annotations(token[1], result)
-            if self._dataset == "replay":
+        elif action == "storage_restore":
+            self._refresh_history_cache()
+            self._notice(f"数据库已恢复。恢复前备份：{result}")
+        elif action == "session_import":
+            self._refresh_history_cache()
+        elif action == "annotations":
+            generation, replay_generation, dataset, session = token
+            if not result or generation != self._annotation_generation:
+                return
+            if dataset == "replay" and replay_generation != self._replay_generation:
+                return
+            model = self.replay_model if dataset == "replay" else self.live_model
+            model.update_annotations(session, result)
+            if self._dataset == dataset:
                 self._apply_filter()
                 self._update_annotation_buttons(self._current_event())
         elif action == "annotate":
@@ -806,6 +872,7 @@ class UsbPdWorkspace(QWidget):
 
     @Slot(object)
     def _replay_changed(self, state: ReplayState) -> None:
+        metadata_changed = state.metadata != self._replay.metadata
         self._replay = state
         ready = state.state in ("ready", "playing", "paused")
         self.play.setEnabled(ready and state.state != "playing")
@@ -815,6 +882,8 @@ class UsbPdWorkspace(QWidget):
         self.replay_export.setEnabled(state.path is not None and state.state != "error" and not self._exporting)
         self.progress.setValue(round(state.progress * 1000))
         self._device_changed(self.device.state)
+        if metadata_changed:
+            self._refresh_timeline()
 
     def _choose_export(self, dataset: str, kind: str) -> None:
         ext = {"raw": "drpd", "csv": "csv", "json": "json", "diagnostics": "md"}[kind]

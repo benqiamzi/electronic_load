@@ -12,6 +12,7 @@ from ..devices.drpd.device import DrpdDevice
 from .analysis_service import AnalysisService
 from .capture_file import CaptureJournal, CaptureSnapshot
 from .log_service import LogService
+from .sink_capabilities import SinkCapabilities
 from .telemetry_service import BusRole, Protection, TelemetryService
 
 
@@ -109,6 +110,7 @@ class CaptureService(QObject):
         )
         self.telemetry.sampled.connect(self._sample)
         self.telemetry.changed.connect(self._telemetry_status)
+        self.sink_capabilities = SinkCapabilities(self._protocol, self)
         self._timer = QTimer(self, interval=60)
         self._timer.timeout.connect(self._poll)
         self._capture.capture_received.connect(self._receive)
@@ -211,6 +213,7 @@ class CaptureService(QObject):
                 or state.capture != "idle" or state.device_capture is not False or state.role_changing):
             return
         self._publish(role_changing=True, error="")
+        self.sink_capabilities.clear()
 
         def failed(error):
             self._publish(role_changing=False)
@@ -239,6 +242,13 @@ class CaptureService(QObject):
         self._protocol.command(f"BUS:CC:ROLE {target}", callback=written, errback=failed)
 
     @Slot()
+    def read_sink_capabilities(self) -> None:
+        state = self._state
+        if (state.connection == "connected" and state.role == "SINK" and not state.role_changing
+                and state.firmware == "1.0.0-beta.1"):
+            self.sink_capabilities.refresh()
+
+    @Slot()
     def query_source(self) -> None:
         if self._state.capture == "running" and self._state.sink_state == "PE_SNK_READY":
             self._protocol.command("SINK:INQ GET_SOURCE_CAP", errback=self._error, key="ui-source-inquiry")
@@ -254,7 +264,7 @@ class CaptureService(QObject):
         session_id = uuid4().hex
         metadata = {
             "session_id": session_id, "firmware_version": self._state.firmware, "port": self._state.port,
-            "provenance": "real", "capture_cycle_ns": self._state.cycle_ns,
+            "device_identity": self._state.identity, "provenance": "real", "capture_cycle_ns": self._state.cycle_ns,
         }
         try:
             if self._journal is None:
@@ -317,6 +327,7 @@ class CaptureService(QObject):
     def _stopped(self) -> None:
         self._timer.stop()
         self.stop_stream()
+        self._index(lambda db: db.finish(self._session_id))
         logging.getLogger(__name__).info("Capture stopped. Device queue peak %d; firmware drop count unavailable",
                                          self._state.peak_queue)
         self._publish(capture="idle", waiting_for_ui=False)
@@ -481,9 +492,12 @@ class CaptureService(QObject):
     def _disconnected(self) -> None:
         self._timer.stop()
         self.telemetry.disconnect()
+        self.sink_capabilities.clear()
         before = self._state.connection
         self._deliver()
         self.stop_stream()
+        if self._state.capture != "idle":
+            self._index(lambda db: db.finish(self._session_id))
         self._waiting = None
         self._metrics = replace(self._metrics, pending=0)
         expected = self._disconnecting or self._closing or before == "error"

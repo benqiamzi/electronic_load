@@ -26,9 +26,12 @@ class MeasurementPage(QWidget):
         header = QHBoxLayout()
         header.addWidget(self.status, 1)
         layout.addLayout(header)
+        self._rack = QSplitter(Qt.Orientation.Vertical)
+        self._rack.setChildrenCollapsible(False)
+        layout.addWidget(self._rack, 1)
         panels = QSplitter(Qt.Orientation.Horizontal)
         panels.setChildrenCollapsible(False)
-        layout.addWidget(panels)
+        self._rack.addWidget(panels)
         vbus = self._panel(panels, "VBUS / IBUS", (
             ("voltage", "电压"), ("current", "电流"), ("power", "功率"),
             ("protection", "保护状态"), ("ovp_us", "最近 OVP"), ("ocp_us", "最近 OCP"),
@@ -73,9 +76,11 @@ class MeasurementPage(QWidget):
         for form in (vbus, cc, accumulator):
             form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self._splitter = panels
-        self._setup_layout_menu(header)
         self.waveforms = MeasurementWaveforms(self)
-        layout.addWidget(self.waveforms, 1)
+        self._rack.addWidget(self.waveforms)
+        self._rack.setStretchFactor(1, 1)
+        self._panels["实时波形"] = self.waveforms
+        self._setup_layout_menu(header)
         device.telemetry_changed.connect(self.update_state)
         device.telemetry_sampled.connect(self.waveforms.add_sample)
         self._clock = QTimer(self, interval=500)
@@ -117,8 +122,18 @@ class MeasurementPage(QWidget):
         saved = self._settings.value("pd/layout-v1/measurement-split")
         if saved:
             self._splitter.restoreState(saved)
+        saved = self._settings.value("pd/layout-v1/measurement-rack")
+        if saved:
+            self._rack.restoreState(saved)
+        else:
+            self._rack.setSizes([260, 400])
+        self._splitter.setVisible(any(action.isChecked() for name, action in self._layout_actions.items()
+                                      if name != "实时波形"))
         self._splitter.splitterMoved.connect(lambda *_: self._settings.setValue(
             "pd/layout-v1/measurement-split", self._splitter.saveState()
+        ))
+        self._rack.splitterMoved.connect(lambda *_: self._settings.setValue(
+            "pd/layout-v1/measurement-rack", self._rack.saveState()
         ))
 
     def _apply_layout(self):
@@ -127,13 +142,17 @@ class MeasurementPage(QWidget):
             self._panels[name].setVisible(action.isChecked())
             if not action.isChecked():
                 hidden.append(name)
+        self._splitter.setVisible(any(action.isChecked() for name, action in self._layout_actions.items()
+                                      if name != "实时波形"))
         self._settings.setValue("pd/layout-v1/measurement-hidden", hidden)
 
     def _reset_layout(self):
         for action in self._layout_actions.values():
             action.setChecked(True)
         self._splitter.setSizes([400, 280, 275])
+        self._rack.setSizes([260, 400])
         self._settings.remove("pd/layout-v1/measurement-split")
+        self._settings.remove("pd/layout-v1/measurement-rack")
 
     def _confirm(self, title, message, action):
         if QMessageBox.question(

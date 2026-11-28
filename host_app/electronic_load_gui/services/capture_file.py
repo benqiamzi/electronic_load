@@ -109,12 +109,23 @@ class CaptureReader:
 
     def __init__(self, path: Path, *, limit: int | None = None) -> None:
         self.path = path
-        self._file = path.open("rb")
-        self.size = min(path.stat().st_size, limit) if limit is not None else path.stat().st_size
+        size = path.stat().st_size
+        self._open(path.open("rb"), min(size, limit) if limit is not None else size)
+
+    @classmethod
+    def from_native(cls, stream, size: int) -> "CaptureReader":
+        reader = cls.__new__(cls)
+        reader._open(stream, size, native_only=True)
+        return reader
+
+    def _open(self, stream, size: int, *, native_only: bool = False) -> None:
+        self._file = stream
+        self.size = size
         self.metadata = {}
         self._position = 0
         try:
             first = self._file.readline(_LINE_LIMIT + 1)
+            self._position = len(first)
             try:
                 header = json.loads(first)
             except (ValueError, UnicodeError):
@@ -124,6 +135,8 @@ class CaptureReader:
                     raise ValueError("捕获文件格式或版本不受支持")
                 self.metadata = header
                 self._entries = self._native_entries()
+            elif native_only:
+                raise ValueError("会话包中的原始捕获须为 .drpd v1")
             else:
                 self._file.seek(0)
                 self._entries = self._import_entries(first.lstrip().startswith(b"{"))
@@ -224,11 +237,11 @@ class CaptureReader:
 
 
 @contextmanager
-def atomic_output(destination: Path):
+def atomic_output(destination: Path, *, mode: str = "wb"):
     """Replace a user-selected destination only after a complete successful export."""
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode="wb", prefix=".drpd-", dir=destination.parent, delete=False) as output:
+        with tempfile.NamedTemporaryFile(mode=mode, prefix=".drpd-", dir=destination.parent, delete=False) as output:
             temporary = Path(output.name)
             yield output
         os.replace(temporary, destination)

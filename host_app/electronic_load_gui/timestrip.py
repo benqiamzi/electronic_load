@@ -3,7 +3,7 @@ from collections import deque
 from math import nan
 
 import pyqtgraph as pg
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 
@@ -11,6 +11,7 @@ class Timestrip(QWidget):
     selected = Signal(object)
     range_selected = Signal(object, object)
     samples_requested = Signal(str, object, object)
+    sample_bounds_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -24,6 +25,10 @@ class Timestrip(QWidget):
         self._focus = None
         self._changing_range = False
         self._last_sample_request = None
+        self._archived_bounds = None
+        self._draw_pending_range = False
+        self._draw = QTimer(self, singleShot=True, interval=40)
+        self._draw.timeout.connect(self._draw_next)
 
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
@@ -86,18 +91,19 @@ class Timestrip(QWidget):
         if self.isVisible() and self._dataset == "live":
             if self._focus is None and self._session != session:
                 self.update_records((), "live")
-            self._render(force_range=self.follow.isChecked())
+            self._queue_render(force_range=self.follow.isChecked())
 
-    def update_records(self, records, dataset, selected=None):
+    def update_records(self, records, dataset, selected=None, session_hint=""):
         if selected is not None:
             session = selected.session_id
         elif dataset == "live" and self._live:
             session = self._live[-1][0]
         else:
-            session = records[-1].session_id if records else ""
+            session = records[-1].session_id if records else session_hint
         changed = session != self._session or dataset != self._dataset
         if changed:
             self._archived = []
+            self._archived_bounds = None
             self._last_sample_request = None
             self._origin = None
         self._session, self._dataset = session, dataset
@@ -108,28 +114,73 @@ class Timestrip(QWidget):
             self._origin = self._times[0]
         if self._origin is None and dataset == "live" and self._live and self._live[0][0] == session:
             self._origin = self._live[0][1]
+        focus = selected is not self._focus and selected is not None
         self._focus = selected
-        self._render(force_range=changed or self.follow.isChecked())
+        if focus:
+            self._pause_follow()
+        if changed or focus:
+            self._draw.stop()
+            self._draw_pending_range = False
+            self._render(force_range=changed, focus=focus)
+        else:
+            self._queue_render(force_range=self.follow.isChecked())
+        if changed and dataset == "replay" and len(session) == 32:
+            self.sample_bounds_requested.emit(session)
+
+    def set_archived_bounds(self, session, bounds):
+        if self._dataset == "replay" and session == self._session and bounds:
+            self._archived_bounds = bounds
+            if self._origin is None:
+                self._origin = bounds[0]
+                self._render(force_range=True)
+            else:
+                self._queue_render()
 
     def set_archived_samples(self, session, key, samples):
         if self._dataset == "replay" and session == self._session and key == self._last_sample_request:
             self._archived = samples
-            self._render()
+            self._queue_render()
+
+    def invalidate_archive(self):
+        if self._dataset == "replay" and len(self._session) == 32:
+            self._archived = []
+            self._archived_bounds = None
+            self._last_sample_request = None
+            self.sample_bounds_requested.emit(self._session)
+            self._queue_render()
+
+    def _queue_render(self, force_range=False):
+        self._draw_pending_range |= force_range
+        if not self._draw.isActive():
+            self._draw.start()
+
+    def _draw_next(self):
+        force_range, self._draw_pending_range = self._draw_pending_range, False
+        self._render(force_range=force_range and self.follow.isChecked())
 
     def _coords(self, timestamp):
         return (timestamp - self._origin) / 1e6
 
     def _fit(self):
         bounds = self._bounds()
+        if self._archived_bounds and bounds:
+            bounds = (min(bounds[0], self._archived_bounds[0]), max(bounds[1], self._archived_bounds[1]))
         if bounds is not None:
-            self._set_range(self._coords(bounds[0]), self._coords(bounds[1]))
+            self._pause_follow()
+            self._show_window(*bounds)
             self._render()
+
+    def _show_window(self, first, last):
+        left, right = self._coords(first), self._coords(last)
+        if left == right:
+            left, right = left - 2, right + 2
+        self._set_range(left, right)
 
     def _bounds(self):
         times = [self._times[i] for i in (0, -1)] if self._times else []
         if self._dataset == "live" and self._live and self._live[0][0] == self._session:
             times.extend((self._live[0][1], self._live[-1][1]))
-        return (min(times), max(times)) if times else None
+        return (min(times), max(times)) if times else self._archived_bounds
 
     def _set_range(self, left, right):
         self._changing_range = True
@@ -138,11 +189,13 @@ class Timestrip(QWidget):
 
     def _range_changed(self):
         if not self._changing_range and self.isVisible():
-            if self.follow.isChecked():
-                self.follow.blockSignals(True)
-                self.follow.setChecked(False)
-                self.follow.blockSignals(False)
-            self._render()
+            self._pause_follow()
+            self._queue_render()
+
+    def _pause_follow(self):
+        self.follow.blockSignals(True)
+        self.follow.setChecked(False)
+        self.follow.blockSignals(False)
 
     def _show_region(self, visible):
         if visible:
@@ -153,10 +206,13 @@ class Timestrip(QWidget):
     def _selected_range(self):
         if self._origin is not None and self._region.isVisible():
             left, right = self._region.getRegion()
-            self.range_selected.emit(max(0, round(self._origin + left * 1e6)),
-                                     max(0, round(self._origin + right * 1e6)))
+            start, end = self._device_range(left, right)
+            self.range_selected.emit(start, end)
 
-    def _render(self, force_range=False):
+    def _device_range(self, left, right):
+        return tuple(min(2**64 - 1, max(0, self._origin + round(t * 1e6))) for t in (left, right))
+
+    def _render(self, force_range=False, focus=False):
         bounds = self._bounds()
         if bounds is None or self._origin is None:
             self.label.setText("设备时间 · 当前会话暂无记录")
@@ -166,14 +222,13 @@ class Timestrip(QWidget):
             self._marker.hide()
             return
         if force_range:
-            right = self._coords(bounds[1])
-            self._set_range(max(self._coords(bounds[0]), right - 10), right)
+            self._show_window(max(bounds[0], bounds[1] - 10_000_000), bounds[1])
         event = self._focus
         if event is not None:
             left, right = self.messages.viewRange()[0]
             point = self._coords(event.timestamp_us)
-            if not left <= point <= right:
-                width = max(0.001, right - left)
+            if focus and not left <= point <= right:
+                width = max(0.01, right - left)
                 self._set_range(point - width / 2, point + width / 2)
             self._marker.setValue(point)
             self._marker.show()
@@ -186,8 +241,7 @@ class Timestrip(QWidget):
             self.label.setText(f"设备时间 · 原点 {self._origin} µs")
 
         left, right = self.messages.viewRange()[0]
-        start = max(0, round(self._origin + left * 1e6))
-        end = max(0, round(self._origin + right * 1e6))
+        start, end = self._device_range(left, right)
         shown = self._events[max(0, bisect_left(self._times, start) - 1):bisect_right(self._times, end)]
         dots = []
         span_x, span_y = [], []
