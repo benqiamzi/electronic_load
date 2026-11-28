@@ -15,6 +15,7 @@ from electronic_load_gui.devices.drpd.protocol_client import DrpdProtocolClient
 from electronic_load_gui.main_window import MainWindow
 from electronic_load_gui.services.capture_file import CaptureJournal, CaptureReader
 from electronic_load_gui.services.log_service import Annotation
+from electronic_load_gui.services.trigger_service import TriggerService
 from electronic_load_gui.pd_views import CaptureTableModel
 from protocol_m7_fixtures import parse_wire, synthetic_mixed_wire
 from test_usb_pd import FIXTURES
@@ -34,6 +35,7 @@ class SimulatedDrpdTransport(QObject):
         self.is_open = False
         self.enabled = False
         self.opens = 0
+        self.commands = []
         self.remove_device.connect(self.unplug)
 
     def open(self, port):
@@ -54,6 +56,7 @@ class SimulatedDrpdTransport(QObject):
 
     def write_bytes(self, data):
         command = data.decode("ascii").strip()
+        self.commands.append(command)
         responses = {"*IDN?": '"MTA",Dr.PD,test,1.0.0-beta.1', "BUS:CC:CAP:CYCLETIME?": "10",
                      "BUS:CC:CAP:EN?": "ON" if self.enabled else "OFF", "SINK:STATUS?": "PE_SNK_READY",
                      "SINK:EPR:EN?": "ON", "SINK:CAP:EPR:COUNT?": "0", "BUS:CC:CAP:COUNT?": str(len(self.queue)),
@@ -160,7 +163,10 @@ class PdWorkspaceTests(unittest.TestCase):
         self.wait(lambda: destination.exists() and not self.ws._exporting)
         with CaptureReader(destination) as reader:
             self.assertEqual(len(tuple(reader)), 48)
-            self.assertEqual(reader.metadata["trigger"]["event"], "OFF")
+            self.assertNotIn("trigger", reader.metadata)
+        self.assertFalse(any(command.startswith("TRIG:") for command in self.transport.commands))
+        self.assertFalse(any(self.ws.navigation.item(i).text() == "Trigger"
+                             for i in range(self.ws.navigation.count())))
         self.transport.remove_device.emit()
         self.wait(lambda: self.ws.device.state.connection == "error" and "拔出" in self.ws.device.state.error)
         self.ws.device.connect_port("COM99")
@@ -205,10 +211,9 @@ class PdWorkspaceTests(unittest.TestCase):
         self.window.show()
         self.window.workspace_manager.select(1)
         self.ws.connect_button.click()
-        self.wait(lambda: self.ws._telemetry.sample is not None and self.ws.trigger._state.config is not None)
+        self.wait(lambda: self.ws._telemetry.sample is not None)
         self.assertEqual(self.ws._telemetry.sample.voltage, 5.11)
         self.assertEqual(self.ws.measurements._values["dut_cc1"].text(), "1.72 V")
-        self.assertEqual(self.ws.trigger._state.config.threshold, 1)
         self.ws.navigation.setCurrentRow(1)
         stream = self.directory / "stream.csv"
         self.ws.device.start_stream.emit(stream)
@@ -240,6 +245,19 @@ class PdWorkspaceTests(unittest.TestCase):
         self.transport.remove_device.emit()
         self.wait(lambda: self.ws._telemetry.sample is None)
         self.assertEqual(self.ws.measurements._values["voltage"].text(), "—")
+
+    def test_deferred_trigger_service_in_isolation(self):
+        transport = SimulatedDrpdTransport(self.window, ())
+        protocol = DrpdProtocolClient(transport, self.window)
+        trigger = TriggerService(protocol, lambda: True, self.window)
+        observed = []
+        trigger.changed.connect(observed.append)
+        transport.open("COM99")
+        trigger.activate("1.0.0-beta.1")
+        self.wait(lambda: observed[-1].config is not None)
+        self.assertEqual(observed[-1].config.threshold, 1)
+        self.assertEqual(trigger.metadata()["event"], "OFF")
+        transport.close()
 
     def test_replay_step_filter_locate_and_restore_selection(self):
         self.window.workspace_manager.select(1)
