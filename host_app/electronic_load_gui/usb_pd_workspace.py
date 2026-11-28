@@ -25,7 +25,7 @@ from .timestrip import Timestrip
 
 
 _NAV = ("设备连接", "实时捕获", "协议分析", "PDO/RDO", "VDM/VDO", "Extended/EPR", "诊断", "离线回放",
-        "模拟测量", "Timestrip", "历史日志")
+        "电量与波形", "Timestrip", "历史日志")
 _DETAIL_TABS = {2: 0, 3: 2, 4: 3, 5: 4, 6: 5}
 _REPLAY_TEXT = {"idle": "尚未打开文件", "ready": "就绪", "playing": "回放中", "paused": "已暂停",
                 "ended": "回放完成", "error": "文件错误"}
@@ -116,6 +116,9 @@ class UsbPdWorkspace(QWidget):
         self.device.capture_cleared.connect(self._live_cleared)
         self.device.finished.connect(self._maybe_closed)
         self.refresh_ports()
+        self._port_scan = QTimer(self, interval=1500)
+        self._port_scan.timeout.connect(self._scan_ports)
+        self._port_scan.start()
         self._device_changed(self.device.state)
         self._replay_changed(self._replay)
         try:
@@ -163,7 +166,8 @@ class UsbPdWorkspace(QWidget):
         self.refresh = _button("刷新串口", self.refresh_ports)
         self.connect_button = _button("连接", self._toggle_connection, primary=True)
         self.status_button = _button("读取设备状态", self.device.refresh_status.emit)
-        for widget in (serial, self.port_combo, self.refresh, self.connect_button, self.status_button):
+        self.role_button = _button("切换到 OBSERVER…", self._toggle_bus_role)
+        for widget in (serial, self.port_combo, self.refresh, self.connect_button, self.status_button, self.role_button):
             row.addWidget(widget)
         row.addStretch()
         body.addLayout(row)
@@ -471,16 +475,23 @@ class UsbPdWorkspace(QWidget):
         self.settings.setValue("pd/auto_follow", enabled)
 
     @Slot()
+    def _scan_ports(self) -> None:
+        if self.isVisible() and self.navigation.currentRow() == 0 and self.device.state.connection in ("disconnected", "error"):
+            self.refresh_ports()
+
+    @Slot()
     def refresh_ports(self) -> None:
+        ports = self.device.available_ports() or [(None, "未发现串口")]
+        current = [(self.port_combo.itemData(i), self.port_combo.itemText(i)) for i in range(self.port_combo.count())]
+        if ports == current:
+            return
         previous = self.port_combo.currentData() or self.settings.value("pd/port")
         self.port_combo.clear()
-        for name, display in self.device.available_ports():
+        for name, display in ports:
             self.port_combo.addItem(display, name)
         index = self.port_combo.findData(previous)
         if index >= 0:
             self.port_combo.setCurrentIndex(index)
-        if not self.port_combo.count():
-            self.port_combo.addItem("未发现串口", None)
 
     def _toggle_connection(self) -> None:
         if self.device.state.connection == "connected":
@@ -500,6 +511,18 @@ class UsbPdWorkspace(QWidget):
         self._telemetry = state
         self._device_changed(self.device.state)
 
+    def _toggle_bus_role(self) -> None:
+        target = "SINK" if self.device.state.role == "OBSERVER" else "OBSERVER"
+        message = (
+            "切换会结束 DRPD 当前的 Sink 协商，接通 DUT 和 USDS 的 VBUS，并将角色保存到设备设置。"
+            "直通后由两端设备协商，VBUS 可能升到高于 5 V。请先确认两端额定值和供电限制。"
+            if target == "OBSERVER" else "切换会关闭 USDS 的 VBUS 路径，由 DRPD 恢复 Sink 协商，并保存角色设置。"
+        )
+        if QMessageBox.question(self, f"切换到 {target}", message,
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                                QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Yes:
+            self.device.set_bus_role.emit(target)
+
     @Slot(object)
     def _device_changed(self, state: DeviceState) -> None:
         connected = state.connection == "connected"
@@ -509,18 +532,22 @@ class UsbPdWorkspace(QWidget):
         self.connect_button.setEnabled(not busy and not self._closing)
         self.refresh.setEnabled(not connected and not busy)
         self.port_combo.setEnabled(not connected and not busy)
-        self.status_button.setEnabled(connected)
-        self.go.setEnabled(connected and not active)
+        self.status_button.setEnabled(connected and not state.role_changing)
+        target = "SINK" if state.role == "OBSERVER" else "OBSERVER"
+        self.role_button.setText("正在读回角色…" if state.role_changing else f"切换到 {target}…")
+        self.role_button.setEnabled(connected and not active and state.device_capture is False
+                                    and bool(state.role) and not state.role_changing)
+        self.go.setEnabled(connected and not active and not state.role_changing)
         self.stream_button.setEnabled(connected)
         self.halt.setEnabled(state.capture in ("running", "starting"))
-        self.query.setEnabled(state.capture == "running")
+        self.query.setEnabled(state.capture == "running" and state.sink_state == "PE_SNK_READY")
         self.clear_raw.setEnabled(not active and not self._exporting and state.count > 0)
         self.live_export.setEnabled(not self._exporting and state.count > 0)
         self.clear_display.setEnabled(self.live_model.rowCount() > 0)
         values = {"connection": f"{_CONNECTION_TEXT[state.connection]} {state.port}".strip(),
                   "identity": state.identity, "firmware": state.firmware, "sink_state": state.sink_state,
-                  "role": self._telemetry.role.role if connected and self._telemetry.role else None,
-                  "attach": self._telemetry.role.attach if connected and self._telemetry.role else None,
+                  "role": state.role or (self._telemetry.role.role if connected and self._telemetry.role else ""),
+                  "attach": self._telemetry.role.attach if connected and self._telemetry.role else state.attach,
                   "sink_error": self._telemetry.sink_error if connected else None, "queue": state.queue,
                   "device_capture": ("ON" if state.device_capture else "OFF") if state.device_capture is not None else "",
                   "cycle": f"{state.cycle_ns:g} ns" if state.cycle_ns is not None else "", "epr_config": state.epr_config,

@@ -147,6 +147,15 @@ class TelemetryService(QObject):
         self._state = replace(self._state, **changes)
         self.changed.emit(self._state)
 
+    def update_role(self, role: BusRole, protection: Protection | None = None) -> None:
+        if self._state.available:
+            changes = {"role": role}
+            if protection is not None:
+                changes["protection"] = protection
+            if role.role != "SINK":
+                changes["sink_error"] = None
+            self._publish(**changes)
+
     def _poll(self):
         if self._state.busy or not self._can_poll() or not self._protocol.is_idle:
             return
