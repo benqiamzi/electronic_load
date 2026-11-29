@@ -111,7 +111,8 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self) -> None:
         self.workspace_selector = WorkspaceSelector(self)
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self._build_toolbar())
+        toolbar = self._build_toolbar()
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
         root = QWidget(self)
         root.setObjectName("dashboard")
         self.workspace_stack = QStackedWidget(self)
@@ -148,6 +149,7 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.pd_status)
         self.pd_workspace = UsbPdWorkspace(self.workspace_manager.settings, self._load_owns_port, self,
                                            device_factory=self._drpd_device_factory)
+        self._pd_toolbar_actions = self.pd_workspace.add_toolbar_actions(toolbar, self._toolbar_spacer)
         self.workspace_stack.addWidget(self.pd_workspace)
         self.pd_workspace.status_changed.connect(self.pd_status.setText)
         self.pd_workspace.notice.connect(self._announce)
@@ -193,6 +195,7 @@ class MainWindow(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         shared_spacer = toolbar.addWidget(spacer)
+        self._toolbar_spacer = shared_spacer
         self.port_combo = QComboBox()
         self.port_combo.setFixedWidth(242)
         self.port_combo.setToolTip("选择电子负载的 USB CDC 串口")
@@ -231,6 +234,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("STM32F411 电子负载上位机" if index == 0 else "STM32F411 电子负载上位机 · USB PD 测试")
         for action in self._load_toolbar_actions:
             action.setVisible(index == 0)
+        for action in self._pd_toolbar_actions:
+            action.setVisible(index == 1)
 
     def _load_owns_port(self, port: str) -> bool:
         transport = self.device.transport

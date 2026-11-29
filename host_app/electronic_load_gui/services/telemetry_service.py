@@ -150,7 +150,7 @@ class TelemetryService(QObject):
     def update_role(self, role: BusRole, protection: Protection | None = None) -> None:
         if self._state.available:
             changes = {"role": role}
-            if protection is not None:
+            if protection is not None or (self._state.role and self._state.role.role != role.role):
                 changes["protection"] = protection
             if role.role != "SINK":
                 changes["sink_error"] = None

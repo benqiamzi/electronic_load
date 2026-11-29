@@ -1,4 +1,4 @@
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from collections.abc import Mapping
 from enum import Enum
 import re
@@ -16,11 +16,13 @@ from .theme import PLACEHOLDER
 STATUS_TEXT = {"valid": "有效", "complete": "完整", "partial": "部分", "pending": "等待分块",
                "invalid": "无效", "context_missing": "缺少上下文", "unsupported": "语义未支持", "unknown": "未知"}
 CRC_TEXT = {"valid": "通过", "invalid": "错误", "unavailable": "不可用"}
-SOURCE_TEXT = {"real": "实机", "synthetic": "构造", "unlabelled": "未标注"}
+SOURCE_TEXT = {"real": "实机", "synthetic": "构造", "unlabelled": "未标注", "inquiry": "查询回读"}
 _HEX_SEARCH = re.compile(r"(?:0x)?([a-f0-9\s:]+)$", re.IGNORECASE)
 
 
 def summary(event: AnalysisEvent) -> str:
+    if event.inquiry is not None:
+        return event.inquiry.summary if event.record is None else f"查询回读 · {event.inquiry.summary}"
     message = event.message
     if message is None:
         return getattr(event.record, "event_text", "") or (event.diagnostics[0].code if event.diagnostics else "")
@@ -61,6 +63,8 @@ class CaptureTableModel(QAbstractTableModel):
         self.byte_limit = byte_limit
         self.hidden = 0
         self.annotations = {}
+        self._inquiry_index = 0
+        self._unlinked_inquiries = {}
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self.rows)
@@ -87,12 +91,13 @@ class CaptureTableModel(QAbstractTableModel):
                 color = "#a32937" if state == "invalid" else "#8e4b14" if event.diagnostics else None
             return QBrush(QColor(color)) if color else None
         annotation = self.annotation(event)
-        if role == Qt.ItemDataRole.ToolTipRole and annotation.note:
-            return annotation.note
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return annotation.note or (summary(event) if event.inquiry is not None else None)
         if role not in (Qt.ItemDataRole.DisplayRole, self.SortRole):
             return None
         header = event.message.header if event.message else None
-        columns = (event.index, event.timestamp_us, event.sop or PLACEHOLDER, event.sender or PLACEHOLDER,
+        frame = index.row() if role == self.SortRole else event.index if event.record is not None else PLACEHOLDER
+        columns = (frame, event.timestamp_us, event.sop or PLACEHOLDER, event.sender or PLACEHOLDER,
                    ("1.0", "2.0", "3.x", "保留")[header.spec_revision] if header else PLACEHOLDER,
                    event.message_name, header.message_id if header else PLACEHOLDER, CRC_TEXT[event.crc],
                    STATUS_TEXT[state], SOURCE_TEXT[event.provenance], summary(event), event.receiver or PLACEHOLDER,
@@ -123,6 +128,8 @@ class CaptureTableModel(QAbstractTableModel):
 
     @staticmethod
     def _cost(event: AnalysisEvent) -> int:
+        if event.record is None:
+            return len(event.inquiry.payload) + 1024
         records = {id(event.record): event.record}
         if event.discovery is not None and event.discovery.request is not None:
             record = event.discovery.request.record
@@ -137,8 +144,36 @@ class CaptureTableModel(QAbstractTableModel):
         return sum(len(record.raw_payload) + 32 * len(getattr(record, "pulse_widths", ())) + 1024
                    for record in records.values())
 
+    def add_inquiry(self, inquiry) -> None:
+        if inquiry.correlatable:
+            for row in range(len(self.rows) - 1, -1, -1):
+                event = self.rows[row]
+                if inquiry.matches(event):
+                    self.rows[row] = replace(event, inquiry=inquiry)
+                    self.dataChanged.emit(self.index(row, 0), self.index(row, self.columnCount() - 1))
+                    return
+        self._inquiry_index -= 1
+        event = AnalysisEvent.from_inquiry(self._inquiry_index, inquiry)
+        self.append((event,))
+        if inquiry.correlatable and self.rows and self.rows[-1] is event:
+            self._unlinked_inquiries[event.index] = inquiry
+
+    def _merge_inquiry(self, event):
+        match = next((index for index, inquiry in self._unlinked_inquiries.items() if inquiry.matches(event)), None)
+        if match is None:
+            return event
+        inquiry = self._unlinked_inquiries.pop(match)
+        row = next(i for i, entry in enumerate(self.rows) if entry.index == match)
+        self.beginRemoveRows(QModelIndex(), row, row)
+        self._bytes -= self._sizes.pop(row)
+        del self.rows[row]
+        self.endRemoveRows()
+        return replace(event, inquiry=inquiry)
+
     def append(self, events) -> None:
         incoming = list(events)
+        if self._unlinked_inquiries:
+            incoming = [self._merge_inquiry(event) for event in incoming]
         sizes = [self._cost(event) for event in incoming]
         incoming_bytes = sum(sizes)
         trim = 0
@@ -154,6 +189,7 @@ class CaptureTableModel(QAbstractTableModel):
             self.beginRemoveRows(QModelIndex(), 0, evict - 1)
             for event in self.rows[:evict]:
                 self.annotations.pop((event.session_id, event.session_index), None)
+                self._unlinked_inquiries.pop(event.index, None)
             del self.rows[:evict]
             del self._sizes[:evict]
             self.endRemoveRows()
@@ -171,6 +207,7 @@ class CaptureTableModel(QAbstractTableModel):
         self.hidden = self.hidden + len(self.rows) if display_only else 0
         self.rows.clear()
         self.annotations.clear()
+        self._unlinked_inquiries.clear()
         self._sizes.clear()
         self._bytes = 0
         self.endResetModel()
@@ -203,9 +240,15 @@ class CaptureFilter(QSortFilterProxyModel):
             return False
         if c.get("state") and event_state(event) != c["state"]:
             return False
-        for field in ("sender", "receiver", "event_type"):
+        for field in ("sender", "receiver"):
             if c.get(field) and getattr(event, field) != c[field]:
                 return False
+        event_type = c.get("event_type")
+        if event_type == "Source Inquiry":
+            if event.inquiry is None:
+                return False
+        elif event_type and event.event_type != event_type:
+            return False
         annotation = self.sourceModel().annotation(event)
         if c.get("flagged") and not annotation.flagged:
             return False
@@ -214,11 +257,13 @@ class CaptureFilter(QSortFilterProxyModel):
         if c.get("end") is not None and event.timestamp_us > c["end"]:
             return False
         scope = c.get("scope")
-        if scope == "power" and not (message and (message.pdos or message.rdo is not None)):
+        readback = event.inquiry if event.record is None else None
+        if scope == "power" and not ((message and (message.pdos or message.rdo is not None)) or (readback and readback.pdos)):
             return False
-        if scope == "vdm" and not (message and message.vdm is not None):
+        if scope == "vdm" and not ((message and message.vdm is not None) or (readback and readback.vdm is not None)):
             return False
-        if scope == "extended" and not (message and message.extended_message is not None):
+        if scope == "extended" and not ((message and message.extended_message is not None) or
+                                        (readback and readback.payload and readback.result.status.response_class == 0)):
             return False
         if (c.get("diagnostics_only") or c.get("level")) and not event.diagnostics and event.crc != "invalid":
             return False
@@ -240,7 +285,7 @@ class CaptureFilter(QSortFilterProxyModel):
         if not found:
             return False
         hex_digits = re.sub(r"[\s:]", "", found[1])
-        raw = getattr(event.record, "decoded_data", getattr(event.record, "event_text_bytes", b""))
+        raw = readback.payload if readback else getattr(event.record, "decoded_data", getattr(event.record, "event_text_bytes", b""))
         return bool(hex_digits) and hex_digits in raw.hex()
 
 
@@ -335,8 +380,9 @@ class PacketDetails(QTabWidget):
             return
         record, msg = event.record, event.message
         root = field_node(self.protocol, event.message_name, STATUS_TEXT[event_state(event)])
-        field_node(root, "原始捕获索引", event.index)
-        field_node(root, "时间 µs", event.timestamp_us)
+        if record is not None:
+            field_node(root, "原始捕获索引", event.index)
+        field_node(root, "读回时间 µs" if record is None else "时间 µs", event.timestamp_us or None)
         field_node(root, "来源", SOURCE_TEXT[event.provenance])
         field_node(root, "SOP", event.sop or None)
         field_node(root, "CRC", CRC_TEXT[event.crc])
@@ -359,12 +405,26 @@ class PacketDetails(QTabWidget):
                 field_node(root, "计算 CRC", msg.crc_calculated, key="raw")
             if msg.extended_message is not None:
                 field_node(root, "Extended Header", msg.extended_message.header)
-        elif not isinstance(record, CaptureRecord):
+        elif record is not None and not isinstance(record, CaptureRecord):
             field_node(root, "固件事件", record.event_text)
-        decoded = record.decoded_data if isinstance(record, CaptureRecord) else record.event_text_bytes
-        self.raw.setPlainText(f"帧 {event.index} · {SOURCE_TEXT[event.provenance]}\n\n"
-                              f"解码字节 · {len(decoded)} B\n{_hex_dump(decoded)}\n\n"
-                              f"原始捕获载荷 · {len(record.raw_payload)} B\n{_hex_dump(record.raw_payload)}")
+        raw = ""
+        if record is not None:
+            decoded = record.decoded_data if isinstance(record, CaptureRecord) else record.event_text_bytes
+            raw = (f"帧 {event.index} · {SOURCE_TEXT[event.provenance]}\n\n"
+                   f"解码字节 · {len(decoded)} B\n{_hex_dump(decoded)}\n\n"
+                   f"原始捕获载荷 · {len(record.raw_payload)} B\n{_hex_dump(record.raw_payload)}")
+        if (inquiry := event.inquiry) is not None:
+            result = inquiry.result
+            readback = field_node(root, "查询回读", result.message)
+            field_node(readback, "请求编号", result.status.request_id)
+            field_node(readback, "查询类型", result.request.token)
+            field_node(readback, "设备结果", result.status.outcome)
+            for label, value in inquiry.fields:
+                field_node(readback, label, value)
+            if raw:
+                raw += "\n\n"
+            raw += f"查询回读载荷 · {len(inquiry.payload)} B\n{_hex_dump(inquiry.payload)}"
+        self.raw.setPlainText(raw)
         self._power_fields(event)
         self._vdm_fields(event)
         self._extended_fields(event)
@@ -378,9 +438,9 @@ class PacketDetails(QTabWidget):
             tree.expandToDepth(1)
 
     def _power_fields(self, event: AnalysisEvent) -> None:
-        if event.message is not None:
-            for pdo in event.message.pdos:
-                field_node(self.power, f"PDO {pdo.index} · {pdo.supply_type.value}", pdo)
+        pdos = event.message.pdos if event.message is not None else event.inquiry.pdos if event.inquiry else ()
+        for pdo in pdos:
+            field_node(self.power, f"PDO {pdo.index} · {pdo.supply_type.value}", pdo)
         rdo = event.power.rdo if event.power else None
         if rdo is not None:
             field_node(self.power, "RDO", rdo)
@@ -388,7 +448,7 @@ class PacketDetails(QTabWidget):
             field_node(self.power, "此帧没有 PDO/RDO")
 
     def _vdm_fields(self, event: AnalysisEvent) -> None:
-        vdm = event.message.vdm if event.message else None
+        vdm = event.message.vdm if event.message else event.inquiry.vdm if event.inquiry else None
         if vdm is None:
             field_node(self.vdm, "此帧没有 VDM/VDO")
             return

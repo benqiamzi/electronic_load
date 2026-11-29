@@ -19,13 +19,38 @@ class MeasurementPage(QWidget):
         self._settings = settings
         self._values = {}
         self._panels = {}
+        self._compact = False
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
         self.status = QLabel("设备未连接")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         header = QHBoxLayout()
         header.addWidget(self.status, 1)
         layout.addLayout(header)
+        self._readouts = QWidget()
+        readout_layout = QHBoxLayout(self._readouts)
+        readout_layout.setContentsMargins(0, 0, 0, 0)
+        self._quick_values = {}
+        for key, title in (("voltage", "VBUS"), ("current", "IBUS"), ("power", "功率"),
+                           ("charge_mah", "累计电荷"), ("energy_mwh", "累计能量")):
+            tile = QWidget()
+            tile.setObjectName("pdReadout")
+            column = QVBoxLayout(tile)
+            column.setContentsMargins(11, 5, 11, 5)
+            column.setSpacing(0)
+            label = QLabel(title)
+            label.setProperty("role", "caption")
+            value = QLabel(PLACEHOLDER)
+            value.setProperty("role", "pdReadoutValue")
+            value.setProperty("metric", key)
+            self._quick_values[key] = value
+            column.addWidget(label)
+            column.addWidget(value)
+            readout_layout.addWidget(tile, 1)
+        layout.addWidget(self._readouts)
+        self._readouts.hide()
         self._rack = QSplitter(Qt.Orientation.Vertical)
         self._rack.setChildrenCollapsible(False)
         layout.addWidget(self._rack, 1)
@@ -119,6 +144,7 @@ class MeasurementPage(QWidget):
         menu.addAction("恢复默认", self._reset_layout)
         button.setMenu(menu)
         header.addWidget(button)
+        self._layout_button = button
         saved = self._settings.value("pd/layout-v1/measurement-split")
         if saved:
             self._splitter.restoreState(saved)
@@ -127,8 +153,7 @@ class MeasurementPage(QWidget):
             self._rack.restoreState(saved)
         else:
             self._rack.setSizes([260, 400])
-        self._splitter.setVisible(any(action.isChecked() for name, action in self._layout_actions.items()
-                                      if name != "实时波形"))
+        self._apply_visibility()
         self._splitter.splitterMoved.connect(lambda *_: self._settings.setValue(
             "pd/layout-v1/measurement-split", self._splitter.saveState()
         ))
@@ -137,14 +162,22 @@ class MeasurementPage(QWidget):
         ))
 
     def _apply_layout(self):
-        hidden = []
-        for name, action in self._layout_actions.items():
-            self._panels[name].setVisible(action.isChecked())
-            if not action.isChecked():
-                hidden.append(name)
-        self._splitter.setVisible(any(action.isChecked() for name, action in self._layout_actions.items()
-                                      if name != "实时波形"))
+        self._apply_visibility()
+        hidden = [name for name, action in self._layout_actions.items() if not action.isChecked()]
         self._settings.setValue("pd/layout-v1/measurement-hidden", hidden)
+
+    def set_compact(self, compact):
+        self._compact = compact
+        self._apply_visibility()
+
+    def _apply_visibility(self):
+        self._readouts.setVisible(self._compact)
+        self._layout_button.setVisible(not self._compact)
+        for name, action in self._layout_actions.items():
+            self._panels[name].setVisible(action.isChecked() or (self._compact and name == "实时波形"))
+        self._splitter.setVisible(not self._compact and any(
+            action.isChecked() for name, action in self._layout_actions.items() if name != "实时波形"
+        ))
 
     def _reset_layout(self):
         for action in self._layout_actions.values():
@@ -209,6 +242,8 @@ class MeasurementPage(QWidget):
             spin.setEnabled(threshold is not None and not state.busy)
             button.setEnabled(spin.isEnabled())
         for key, label in self._values.items():
+            label.setText(values.get(key, PLACEHOLDER))
+        for key, label in self._quick_values.items():
             label.setText(values.get(key, PLACEHOLDER))
         self._reset_accumulator.setEnabled(bool(fresh) and not state.busy)
         self._reset_protection.setEnabled(values.get("protection") in ("OVP", "OCP") and not state.busy)

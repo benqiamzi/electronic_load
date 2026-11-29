@@ -93,6 +93,19 @@ QLabel[role="dacReadout"] {{
     font-size: 19px;
     font-weight: 600;
 }}
+QListWidget#pdoChoices {{
+    background: #ffffff;
+    border: 1px solid #d4deea;
+    border-radius: 6px;
+    selection-background-color: #dbeafa;
+    selection-color: #193f63;
+}}
+QListWidget#pdoChoices::item {{
+    border-bottom: 1px solid #e4ebf3;
+}}
+QListWidget#pdoChoices::item:selected {{
+    background: #dbeafa;
+}}
 QToolBar#mainToolbar {{
     background: #ffffff;
     border: none;
@@ -251,16 +264,26 @@ QPushButton[role="workspaceOption"][active="true"] {{
     border-color: #adc2d9;
 }}
 QPushButton[role="workspaceOption"] {{ border-color: transparent; text-align: left; }}
-QListWidget#workspaceNavigation {{
+QWidget#pdReadout {{
     background: #ffffff;
     border: 1px solid #d4deea;
-    border-radius: 8px;
-    padding: 5px;
-    outline: 0;
+    border-radius: 6px;
 }}
-QListWidget#workspaceNavigation::item {{ padding: 7px 9px; border-radius: 5px; }}
-QListWidget#workspaceNavigation::item:hover {{ background: #f3f7fb; }}
-QListWidget#workspaceNavigation::item:selected {{ background: #dceafa; color: #225a91; }}
+QLabel[role="pdReadoutValue"] {{
+    font-size: 23px;
+    font-weight: 600;
+}}
+QToolButton[pdActive="true"], QToolBar#mainToolbar QToolButton:checked, QWidget#pdWorkspace QToolButton:checked {{
+    background: #e6eff9;
+    border-color: #adc2d9;
+    color: #225a91;
+}}
+QToolButton[pdCapture="true"]:enabled {{
+    background: #225a91;
+    color: #ffffff;
+    padding-right: 9px;
+}}
+QToolButton[pdCapture="true"]:enabled:hover {{ background: #194c80; }}
 QWidget#pdWorkspace QTableView, QWidget#pdWorkspace QTreeWidget, QWidget#pdWorkspace QPlainTextEdit {{
     background: #ffffff;
     alternate-background-color: #f6f9fc;

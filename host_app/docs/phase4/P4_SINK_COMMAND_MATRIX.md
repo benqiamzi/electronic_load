@@ -11,7 +11,8 @@
 | `SINK:STATUS:ERROR?` | 无参数，返回错误码 | 0 |
 | `SINK:REQUEST:STATUS?` | 无参数，结果、0 基索引、mV、mA | `ACCEPTED,0,5000,3000` 为当前已有状态 |
 | `SINK:EPR:EN?` | 无参数，EPR 允许配置 | ON，实测 Source 列表无 EPR 档位 |
-| `SINK:PDO index,voltage_mv,current_ma` | 0 基索引和整数 mV/mA，固件会按当前 Source PDO 校验范围，0 mA 表示自动取上限 | 写入待台架验证 |
+| `SINK:PDO index,voltage_mv,current_ma` | 0 基索引和整数 mV/mA。Fixed 电流步进 10 mA。PPS 为 20 mV、50 mA。SPR AVS 为 100 mV、50 mA，按 15 V 分段校验电流。上位机要求明确的正电流值 | 模拟串口验证，主动写入待台架验证 |
+| `SYST:ERR?` / `SYST:TIMESTAMP?` | 查询 SCPI 错误队列，或读取与捕获相同的设备微秒时间用于关联报文 | 命令与单位已复核固件源码 |
 | SPR AVS / EPR AVS | SPR AVS 分别报告 15 V 及 20 V 电流范围，EPR AVS 报告范围及功率上限 | 复核源码字段，当前 Source 未通告 |
 
-PDO 可选范围由每次 Source Capabilities 决定，实时电压、电流继续使用独立的 `MEAS:ALL?`。 [Sink PDO 页面](P4_SINK_CONTROL.md)
+PDO 可选范围由每次 Source Capabilities 决定，实时电压、电流继续使用独立的 `MEAS:ALL?`。 [PDO选择页面](P4_SINK_CONTROL.md)
