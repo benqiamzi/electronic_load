@@ -1,9 +1,10 @@
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
+    QPushButton, QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget,
 )
 
 
@@ -20,6 +21,7 @@ class HistoryPage(QWidget):
         self._rows = []
         self._before = ""
         self._session_rows = []
+        self._imported = None
         layout = QVBoxLayout(self)
         bar = QHBoxLayout()
         self.sessions_box = QComboBox()
@@ -29,6 +31,11 @@ class HistoryPage(QWidget):
         self._button(bar, "刷新", self.refresh)
         self.older = self._button(bar, "更早轮次", self._older)
         self._button(bar, "删除会话", self._delete)
+        self._menu(bar, "会话包", (("导出会话包…", self._export_session), ("导入会话包…", self._choose_session)))
+        self._menu(bar, "数据库", (
+            ("完整性检查", lambda: self.request.emit("storage_check", None, None)),
+            ("备份…", self._backup_database), ("从备份恢复…", self._restore_database),
+        ))
         layout.addLayout(bar)
         filters = QHBoxLayout()
         self.keyword = QLineEdit(placeholderText="消息、诊断代码或备注")
@@ -72,10 +79,12 @@ class HistoryPage(QWidget):
         actions = QHBoxLayout()
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
         actions.addWidget(self.status, 1)
         self.previous = self._button(actions, "上一页", self._previous)
         self.next = self._button(actions, "下一页", self._next)
         self._button(actions, "打开原始记录", self.open_selected)
+        self._button(actions, "打开会话", lambda: self._open_replay(None))
         layout.addLayout(actions)
 
     @staticmethod
@@ -84,6 +93,54 @@ class HistoryPage(QWidget):
         button.clicked.connect(action)
         layout.addWidget(button)
         return button
+
+    @staticmethod
+    def _menu(layout, label, actions):
+        button = QToolButton()
+        button.setText(label)
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(button)
+        for title, action in actions:
+            menu.addAction(title, action)
+        button.setMenu(menu)
+        layout.addWidget(button)
+
+    def _export_session(self):
+        session = self.sessions_box.currentData()
+        if session:
+            path, _ = QFileDialog.getSaveFileName(self, "导出会话包", f"{session[:8]}.drpd-session",
+                                                  "DRPD 会话包 (*.drpd-session)")
+            if path:
+                target = Path(path)
+                if target.suffix.casefold() != ".drpd-session":
+                    target = target.with_name(target.name + ".drpd-session")
+                self.request.emit("session_export", str(target), (session, target))
+
+    def _choose_session(self):
+        path, _ = QFileDialog.getOpenFileName(self, "导入会话包", "", "DRPD 会话包 (*.drpd-session)")
+        if path:
+            self.import_session(Path(path))
+
+    def import_session(self, path):
+        self.request.emit("session_import", None, path)
+
+    def _backup_database(self):
+        path, _ = QFileDialog.getSaveFileName(self, "备份历史日志", "drpd-history-backup.sqlite3",
+                                              "SQLite (*.sqlite3)")
+        if path:
+            self.request.emit("storage_backup", None, Path(path))
+
+    def _restore_database(self):
+        if self._active_capture():
+            self.status.setText("请先停止捕获")
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择历史数据库备份", "", "SQLite (*.sqlite3)")
+        if not path:
+            return
+        if QMessageBox.question(self, "恢复数据库", "恢复会替换当前历史库。现有数据库将先保存为单独的备份。",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                                QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Yes:
+            self.request.emit("storage_restore", None, Path(path))
 
     def refresh(self):
         self._before = ""
@@ -154,40 +211,68 @@ class HistoryPage(QWidget):
 
     def open_selected(self):
         row = self.table.currentRow()
+        if 0 <= row < len(self._rows):
+            self._open_replay(self._rows[row]["frame"])
+
+    def _open_replay(self, frame):
         session = self.sessions_box.currentData()
-        if session and 0 <= row < len(self._rows):
+        if session:
             try:
                 path = self._replay_path(session)
             except OSError as exc:
                 self.status.setText(str(exc))
             else:
-                self.request.emit("replay", self._rows[row]["frame"], (session, path))
+                self.request.emit("replay", frame, (session, path))
 
     def result(self, action, token, payload, error):
-        if action not in ("sessions", "query", "remove", "replay"):
+        if action not in ("sessions", "query", "remove", "replay", "session_import", "session_export",
+                          "storage_check", "storage_backup", "storage_restore"):
             return
         if action == "query" and token != self._current_query:
             return
         if error:
             self.status.setText(error)
         elif action == "sessions":
-            self._session_rows, size = payload
+            self._session_rows, storage = payload
             current = self.sessions_box.currentData()
             self.sessions_box.blockSignals(True)
             self.sessions_box.clear()
             for row in self._session_rows:
                 started = datetime.fromisoformat(row["started"]).astimezone()
                 self.sessions_box.addItem(f"{started:%Y-%m-%d %H:%M:%S} · {row['id'][:8]}", row["id"])
+            if self._imported is not None:
+                current, started = self._imported
+                if self.sessions_box.findData(current) < 0:
+                    local = datetime.fromisoformat(started).astimezone()
+                    self.sessions_box.addItem(f"{local:%Y-%m-%d %H:%M:%S} · {current[:8]}", current)
+                self._imported = None
             if (selected := self.sessions_box.findData(current)) >= 0:
                 self.sessions_box.setCurrentIndex(selected)
             self.sessions_box.blockSignals(False)
             self.older.setEnabled(len(self._session_rows) == 100)
-            self.status.setText(f"历史库 {size / (1024 * 1024):.2f} MiB")
+            self.status.setText(self._storage_text(storage))
             self.search()
         elif action == "query":
             self._show_rows(payload)
         elif action == "remove":
             self.refresh()
+        elif action == "session_import":
+            self._imported = (payload["session_id"], payload["started_at"])
+            self.refresh()
+        elif action == "session_export":
+            self.status.setText(f"已导出 {payload['counts']['records']} 帧 · {Path(token).name}")
+        elif action == "storage_check":
+            self.status.setText("完整性检查通过 · " + self._storage_text(payload))
+        elif action == "storage_backup":
+            self.status.setText(f"已备份到 {payload.name}")
+        elif action == "storage_restore":
+            self.refresh()
+
+    @staticmethod
+    def _storage_text(storage):
+        mib = 1024 * 1024
+        space = f"历史库 {storage['database'] / mib:.2f} MiB · WAL {storage['wal'] / mib:.2f} MiB"
+        return space + (f" · 磁盘剩余 {storage['free'] / mib:.0f} MiB" if storage["free"] < 256 * mib else "")
 
     def _show_rows(self, rows):
         has_next = len(rows) > 200

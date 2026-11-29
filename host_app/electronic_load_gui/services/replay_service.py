@@ -8,6 +8,7 @@ from .analysis_service import AnalysisService
 from .capture_file import CaptureEntry, CaptureReader
 from .export_service import ExportJob, ExportService
 from .log_service import LogService
+from .session_package import SessionPackage
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,15 +129,19 @@ class ReplayService(QObject):
         if self._count >= frame:
             self.load(self._path)
         self._pause()
+        context = []
         try:
             while self._next is not None and self._count < frame - 1:
                 if QThread.currentThread().isInterruptionRequested():
                     return
-                entry = self._next
-                self._count += 1
-                self._analysis.consume(self._count, entry.record, entry.provenance)
+                event = self._analyze_next()
+                if self._count >= frame - 32:
+                    context.append(event)
                 self._advance()
-            self.control("step", 0)
+            if self._next is not None:
+                session = self._next.session_id or f"replay:{self._segment}"
+                self._clock_ms = self._due_ms
+                self._tick(single=True, context=tuple(event for event in context if event.session_id == session))
         except Exception as exc:
             self._fail(exc)
 
@@ -146,17 +151,13 @@ class ReplayService(QObject):
             self._timer.start(min(1000, int(delay + 0.999)))
 
     @Slot()
-    def _tick(self, single: bool = False) -> None:
+    def _tick(self, single: bool = False, context=()) -> None:
         if self._waiting is not None or (not single and self._state != "playing"):
             return
-        batch = []
+        batch = list(context)
         try:
             while self._next is not None and (single or self._due_ms <= self._now_ms()) and len(batch) < 96:
-                entry = self._next
-                self._count += 1
-                batch.append(self._analysis.consume(self._count, entry.record, entry.provenance,
-                                                    entry.session_id or f"replay:{self._segment}",
-                                                    entry.session_index or self._count))
+                batch.append(self._analyze_next())
                 self._advance()
                 if single:
                     break
@@ -170,6 +171,12 @@ class ReplayService(QObject):
             self._state = "ended"
         self._publish()
         self._schedule()
+
+    def _analyze_next(self):
+        entry = self._next
+        self._count += 1
+        return self._analysis.consume(self._count, entry.record, entry.provenance,
+                                      entry.session_id or f"replay:{self._segment}", entry.session_index or self._count)
 
     @Slot(int)
     def acknowledge(self, token: int) -> None:
@@ -193,9 +200,10 @@ class ReplayService(QObject):
     @Slot(object, str, object, object)
     def history(self, path, action, token, args):
         try:
+            cancelled = QThread.currentThread().isInterruptionRequested
             with LogService(path) as db:
                 if action == "sessions":
-                    result = (db.sessions(args), db.size_bytes())
+                    result = (db.sessions(args), db.storage())
                 elif action == "query":
                     session, params = args
                     result = db.query(session, **params)
@@ -209,9 +217,23 @@ class ReplayService(QObject):
                     result = args[-1]
                 elif action == "samples":
                     result = db.samples(*args)
+                elif action == "sample_bounds":
+                    result = db.sample_bounds(args)
                 elif action == "replay":
-                    db.export_raw(*args, cancelled=QThread.currentThread().isInterruptionRequested)
+                    db.export_raw(*args, cancelled=cancelled)
                     result = args[-1]
+                elif action == "session_export":
+                    result = SessionPackage().export(db, *args, cancelled=cancelled)
+                elif action == "session_import":
+                    result = SessionPackage().restore(db, args, cancelled=cancelled)
+                elif action == "storage_check":
+                    db.check()
+                    result = db.storage()
+                elif action == "storage_backup":
+                    db.backup(args, cancelled)
+                    result = args
+                elif action == "storage_restore":
+                    result = db.restore(args, cancelled)
                 else:
                     raise ValueError("未知历史日志操作")
             self.history_result.emit(action, token, result, "")

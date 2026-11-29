@@ -29,6 +29,8 @@ class DeviceService(QObject):
     set_threshold = Signal(str, float)
     reset_accumulator = Signal()
     reset_protection = Signal()
+    sink_capabilities_changed = Signal(object)
+    read_sink_capabilities = Signal()
 
     _connect = Signal(str)
     disconnect_port = Signal()
@@ -93,6 +95,8 @@ class DeviceService(QObject):
         worker.stream_changed.connect(self.stream_changed)
         self.start_stream.connect(worker.start_stream)
         self.stop_stream.connect(worker.stop_stream)
+        self.read_sink_capabilities.connect(worker.read_sink_capabilities)
+        worker.sink_capabilities.changed.connect(self.sink_capabilities_changed)
         worker.changed.connect(self._update)
         worker.error.connect(self.error)
         worker.batch_ready.connect(self.batch_ready)

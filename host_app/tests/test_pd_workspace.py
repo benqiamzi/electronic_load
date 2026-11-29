@@ -15,7 +15,9 @@ from electronic_load_gui.devices.drpd.capture_client import CaptureClient
 from electronic_load_gui.devices.drpd.protocol_client import DrpdProtocolClient
 from electronic_load_gui.main_window import MainWindow
 from electronic_load_gui.services.capture_file import CaptureJournal, CaptureReader
-from electronic_load_gui.services.log_service import Annotation
+from electronic_load_gui.services.analysis_service import AnalysisService
+from electronic_load_gui.services.log_service import Annotation, LogService
+from electronic_load_gui.services.session_package import SessionPackage
 from electronic_load_gui.services.telemetry_service import AnalogSample
 from electronic_load_gui.services.trigger_service import TriggerService
 from electronic_load_gui.pd_views import CaptureTableModel
@@ -68,7 +70,11 @@ class SimulatedDrpdTransport(QObject):
                      "BUS:VBUS:OVPT?": "48", "BUS:VBUS:OCPT?": "5", "SINK:STATUS:ERROR?": "0",
                      "TRIG:STAT?": "IDLE", "TRIG:EV:COUNT?": "0", "TRIG:EV:TYPE?": "OFF",
                      "TRIG:EV:THRESH?": "1", "TRIG:EV:SEND?": "ANY", "TRIG:EV:MSGTYPE:FILT?": "",
-                     "TRIG:EV:AUTOREPEAT?": "OFF", "TRIG:SYNC:MODE?": "PULSE_HIGH", "TRIG:SYNC:PULSE?": "1000"}
+                     "TRIG:EV:AUTOREPEAT?": "OFF", "TRIG:SYNC:MODE?": "PULSE_HIGH", "TRIG:SYNC:PULSE?": "1000",
+                     "SINK:PDO:COUNT?": "3", "SINK:PDO? 0": "FIXED,5,3,", "SINK:PDO? 1": "SPR_PPS,5,11,5,",
+                     "SINK:PDO? 2": "EPR_AVS,15,28,140", "SINK:STATUS:PDO?": "FIXED,5,3",
+                     "SINK:STATUS:VOLTAGE?": "5000", "SINK:STATUS:CURRENT?": "3000",
+                     "SINK:REQUEST:STATUS?": "ACCEPTED,0,5000,3000"}
         if command in responses:
             response = (responses[command] + "\n").encode("ascii")
         elif command == "BUS:CC:CAP:DATA?":
@@ -199,7 +205,9 @@ class PdWorkspaceTests(unittest.TestCase):
         self.ws.navigation.setCurrentRow(4)
         self.ws.set_auto_follow(False)
         self.ws.measurements._layout_actions["CC Lines"].setChecked(False)
+        self.ws.measurements._layout_actions["实时波形"].setChecked(False)
         self.ws._detail_action.setChecked(False)
+        self.ws._list_action.setChecked(False)
         self.settings.sync()
         restored_settings = QSettings(self.settings.fileName(), QSettings.Format.IniFormat)
         restored = MainWindow(settings=restored_settings)
@@ -208,7 +216,9 @@ class PdWorkspaceTests(unittest.TestCase):
         self.assertEqual(restored.pd_workspace.navigation.currentRow(), 4)
         self.assertFalse(restored.pd_workspace._follow)
         self.assertFalse(restored.pd_workspace.measurements._layout_actions["CC Lines"].isChecked())
+        self.assertFalse(restored.pd_workspace.measurements._layout_actions["实时波形"].isChecked())
         self.assertFalse(restored.pd_workspace._detail_action.isChecked())
+        self.assertFalse(restored.pd_workspace._list_action.isChecked())
         self.assertEqual(restored.pd_workspace.device.state.connection, "disconnected")
         self.assertFalse(restored.pd_workspace.running)
 
@@ -250,6 +260,37 @@ class PdWorkspaceTests(unittest.TestCase):
         self.transport.remove_device.emit()
         self.wait(lambda: self.ws._telemetry.sample is None)
         self.assertEqual(self.ws.measurements._values["voltage"].text(), "—")
+
+    def test_session_package_import_recovers_annotation_and_timeline(self):
+        self.window.show()
+        self.window.workspace_manager.select(1)
+        path = self.directory / "sample.drpd-session"
+        session = "c" * 32
+        with CaptureReader(FIXTURES / "usb_pd_real.json") as reader:
+            record = next(iter(reader)).record
+        event = AnalysisService().consume(1, record, "real", session, 1)
+        with LogService(self.directory / "source.sqlite3") as history:
+            history.start(session, {"capture_cycle_ns": 10.0})
+            history.add((event,))
+            history.add_sample(session, AnalogSample.parse(
+                f"{event.timestamp_us},5.11,0.31,1.72,0,0,0,2.95,0,1.63,4000,12,50"
+            ))
+            history.annotate(session, 1, Annotation(True, "会话包标注"))
+            history.finish(session)
+            SessionPackage().export(history, session, path)
+        self.ws.open_capture(path)
+        self.wait(lambda: self.ws.history.table.rowCount() == 1)
+        self.assertEqual(self.ws.history.sessions_box.currentData(), session)
+        self.assertIn("会话包标注", self.ws.history.table.item(0, 8).text())
+        self.ws.history.table.selectRow(0)
+        self.ws.history.open_selected()
+        self.wait(lambda: self.ws._current_event() is not None and len(self.ws.timestrip._archived) == 1)
+        self.assertEqual(self.ws._current_event().session_id, session)
+        plot = self.ws.timestrip.messages
+        plot.setXRange(10, 11, padding=0)
+        self.wait(lambda: self.ws.timestrip._last_sample_request[0] > event.timestamp_us)
+        self.assertGreaterEqual(plot.viewRange()[0][0], 9.9)
+        self.assertEqual(self.ws._current_event().index, 1)
 
     def test_measurement_page_draws_live_samples_before_packet_capture(self):
         self.window.show()
@@ -306,6 +347,21 @@ class PdWorkspaceTests(unittest.TestCase):
         self.assertIn("BUS:VBUS:STAT?", after_switch)
         self.assertNotIn("BUS:CC:ROLE SINK", after_switch)
         self.assertFalse(any(command.startswith("SINK:") for command in after_switch))
+
+    def test_read_only_sink_pdos_displays_contract_and_clears_after_disconnect(self):
+        self.ws.navigation.setCurrentRow(11)
+        self.ws.device.connect_port("COM99")
+        page = self.ws.sink_pdos
+        self.wait(page.refresh.isEnabled)
+        page.refresh.click()
+        self.wait(lambda: page.table.rowCount() == 3)
+        self.assertEqual(page.table.item(0, 2).text(), "5")
+        self.assertEqual(page.table.item(1, 3).text(), "11")
+        self.assertEqual(page.table.item(2, 5).text(), "140")
+        self.assertIn("协商值 FIXED · 5 V · 3 A", page.status.text())
+        self.assertFalse(any(command.startswith("SINK:PDO ") for command in self.transport.commands))
+        self.transport.remove_device.emit()
+        self.wait(lambda: page.table.rowCount() == 0 and not page.refresh.isEnabled())
 
     def test_deferred_trigger_service_in_isolation(self):
         transport = SimulatedDrpdTransport(self.window, ())

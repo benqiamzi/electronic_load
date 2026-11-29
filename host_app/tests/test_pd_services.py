@@ -1,19 +1,91 @@
 import csv
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from zipfile import ZipFile
 
 from electronic_load_gui.services.analysis_service import AnalysisService, event_state
 from electronic_load_gui.services.capture_file import CaptureJournal, CaptureReader
 from electronic_load_gui.services.export_service import ExportJob, ExportService
 from electronic_load_gui.services.log_service import Annotation, LogService
+from electronic_load_gui.services.session_package import MANIFEST, RAW, SessionPackage
 
 from protocol_m7_fixtures import parse_wire, synthetic_mixed_wire
 from test_usb_pd import FIXTURES
 
 
 class PdServiceTests(unittest.TestCase):
+    def test_portable_session_round_trip_and_atomic_import(self):
+        session = "b" * 32
+        _, wire, _ = synthetic_mixed_wire()
+        record = next(parse_wire(wire))
+        event = AnalysisService().consume(1, record, "synthetic", session, 1)
+        started, ended = "2026-11-28T00:00:00+00:00", "2026-11-28T00:01:00+00:00"
+        metadata = {"device_identity": "Dr.PD", "firmware_version": "1.0.0-beta.1", "capture_cycle_ns": 10.0}
+        sample = {"timestamp_us": 2**64 - 1, "received_at": started, "voltage": 5.0, "current": -0.25,
+                  "dut_cc1": 1.0, "dut_cc2": 0.0, "usds_cc1": 0.1, "usds_cc2": 0.0,
+                  "adc_reference": 3.0, "ground_reference": 0.0, "current_reference": 1.6,
+                  "elapsed_us": 60000, "charge_mah": 4, "energy_mwh": 5}
+        annotation = Annotation(True, "测试备注\n第二行")
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            package_path, broken, inconsistent = (root / name for name in ("ok.drpd-session", "broken.zip", "counts.zip"))
+            service = SessionPackage()
+            with LogService(root / "source.sqlite3") as history:
+                history.restore_session(session, started, ended, metadata, (event,), (sample,), ((1, annotation),))
+                manifest = service.export(history, session, package_path)
+                self.assertEqual(manifest["ended_at"], ended)
+                self.assertEqual(manifest["counts"], {"records": 1, "samples": 1, "annotations": 1})
+                with self.assertRaises(InterruptedError):
+                    service.export(history, session, package_path, cancelled=lambda: True)
+            with ZipFile(package_path) as archive, ZipFile(broken, "w") as bad, ZipFile(inconsistent, "w") as bad_count:
+                for name in archive.namelist():
+                    data = archive.read(name)
+                    bad.writestr(name, data + b"x" if name == RAW else data)
+                    if name == MANIFEST:
+                        updated = json.loads(data)
+                        updated["counts"]["samples"] = 2
+                        data = json.dumps(updated).encode()
+                    bad_count.writestr(name, data)
+            with LogService(root / "target.sqlite3") as history:
+                with self.assertRaisesRegex(ValueError, "校验失败"):
+                    service.restore(history, broken)
+                with self.assertRaisesRegex(ValueError, "采样数不符"):
+                    service.restore(history, inconsistent)
+                self.assertEqual(history.sessions(), [])
+                self.assertEqual(history.db.execute("SELECT count(*) FROM records").fetchone()[0], 0)
+                self.assertEqual(service.restore(history, package_path), manifest)
+                with self.assertRaisesRegex(ValueError, "相同会话"):
+                    service.restore(history, package_path)
+                self.assertEqual(history.annotation(session, 1), annotation)
+                self.assertEqual(list(history.session_samples(session)), [sample])
+                self.assertEqual(history.sample_bounds(session), (2**64 - 1,) * 2)
+                history.export_raw(session, root / "capture.drpd")
+            with CaptureReader(root / "capture.drpd") as reader:
+                restored, = tuple(reader)
+            self.assertEqual(restored.provenance, "synthetic")
+            self.assertEqual(restored.record.raw_payload, record.raw_payload)
+
+    def test_history_backup_and_validated_restore_keep_pre_restore_copy(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            with LogService(root / "history.sqlite3") as history:
+                history.start("a" * 32, {})
+                history.backup(root / "backup.sqlite3")
+                history.start("b" * 32, {})
+                invalid = root / "invalid.sqlite3"
+                invalid.write_text("not a database", encoding="utf-8")
+                with self.assertRaisesRegex(sqlite3.DatabaseError, "not a database"):
+                    history.restore(invalid)
+                self.assertEqual(len(history.sessions()), 2)
+                saved = history.restore(root / "backup.sqlite3")
+                history.check()
+                self.assertEqual([row["id"] for row in history.sessions()], ["a" * 32])
+            with LogService(saved) as before_restore:
+                self.assertEqual(len(before_restore.sessions()), 2)
+
     def test_history_pages_annotations_and_exports_preserve_session_payloads(self):
         _, wire, _ = synthetic_mixed_wire()
         raw_records = tuple(parse_wire(wire))[:3]
