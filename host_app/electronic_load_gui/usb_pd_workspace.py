@@ -22,11 +22,10 @@ from .services.telemetry_service import TelemetryState
 from .telemetry_views import MeasurementPage
 from .theme import PLACEHOLDER, set_tone
 from .timestrip import Timestrip
-from .trigger_views import TriggerPage
 
 
 _NAV = ("设备连接", "实时捕获", "协议分析", "PDO/RDO", "VDM/VDO", "Extended/EPR", "诊断", "离线回放",
-        "模拟测量", "Timestrip", "历史日志", "Trigger")
+        "模拟测量", "Timestrip", "历史日志")
 _DETAIL_TABS = {2: 0, 3: 2, 4: 3, 5: 4, 6: 5}
 _REPLAY_TEXT = {"idle": "尚未打开文件", "ready": "就绪", "playing": "回放中", "paused": "已暂停",
                 "ended": "回放完成", "error": "文件错误"}
@@ -144,8 +143,6 @@ class UsbPdWorkspace(QWidget):
         self.history = HistoryPage(lambda: self.device.state.capture != "idle", self._history_replay_path)
         self.history.request.connect(self._request_history)
         self.pages.addWidget(self.history)
-        self.trigger = TriggerPage(self.device)
-        self.pages.addWidget(self.trigger)
         outer.addWidget(self.pages, 1)
         self.navigation.currentRowChanged.connect(self._navigate)
 
@@ -357,12 +354,10 @@ class UsbPdWorkspace(QWidget):
         if row < 0:
             return
         self.settings.setValue("pd/page", row)
-        self.pages.setCurrentIndex({8: 2, 10: 3, 11: 4}.get(row, int(row != 0)))
+        self.pages.setCurrentIndex({8: 2, 10: 3}.get(row, int(row != 0)))
         if row == 10:
             self.history.refresh()
-        if row == 11:
-            self.device.refresh_trigger.emit()
-        if row in (0, 8, 10, 11):
+        if row in (0, 8, 10):
             return
         self.timestrip.setVisible(row == 9)
         self.details.setVisible(self._detail_action.isChecked())

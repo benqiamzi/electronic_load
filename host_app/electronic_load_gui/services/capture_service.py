@@ -13,7 +13,6 @@ from .analysis_service import AnalysisService
 from .capture_file import CaptureJournal, CaptureSnapshot
 from .log_service import LogService
 from .telemetry_service import TelemetryService
-from .trigger_service import TriggerService
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +98,6 @@ class CaptureService(QObject):
         self._disconnecting = False
         self._closing = False
         self._disk_failed = False
-        self._start_after_trigger = False
         self.telemetry = TelemetryService(
             self._protocol,
             lambda: self._state.connection == "connected" and self._state.capture in ("idle", "running")
@@ -107,10 +105,6 @@ class CaptureService(QObject):
             self,
         )
         self.telemetry.sampled.connect(self._sample)
-        self.trigger = TriggerService(
-            self._protocol, lambda: self._state.connection == "connected" and self._state.capture == "idle", self
-        )
-        self.trigger.changed.connect(self._trigger_changed)
         self._timer = QTimer(self, interval=60)
         self._timer.timeout.connect(self._poll)
         self._capture.capture_received.connect(self._receive)
@@ -161,7 +155,6 @@ class CaptureService(QObject):
         self._publish(connection="connected", last_communication=self._now(), device_capture=value == "ON")
         self.refresh_status()
         self.telemetry.activate(self._state.firmware)
-        self.trigger.activate(self._state.firmware)
 
     @Slot()
     def refresh_status(self) -> None:
@@ -191,12 +184,6 @@ class CaptureService(QObject):
     def start(self) -> None:
         if self._state.connection != "connected" or self._state.capture != "idle" or self._closing:
             return
-        if self.trigger.writing:
-            self._error("请等待 Trigger 配置读回后再启动捕获")
-            return
-        if self.trigger.loading_initial_config:
-            self._start_after_trigger = True
-            return
         if self._disk_failed:
             self._error("捕获文件写入失败。请保存可读部分并清空本次捕获后重试。")
             return
@@ -205,9 +192,6 @@ class CaptureService(QObject):
             "session_id": session_id, "firmware_version": self._state.firmware, "port": self._state.port,
             "provenance": "real", "capture_cycle_ns": self._state.cycle_ns,
         }
-        trigger = self.trigger.metadata()
-        if trigger is not None:
-            metadata["trigger"] = trigger
         try:
             if self._journal is None:
                 self._journal = CaptureJournal(self._path, metadata)
@@ -252,7 +236,6 @@ class CaptureService(QObject):
 
     @Slot()
     def stop(self) -> None:
-        self._start_after_trigger = False
         if self._state.capture not in ("running", "starting"):
             return
         self._timer.stop()
@@ -433,9 +416,7 @@ class CaptureService(QObject):
     @Slot()
     def _disconnected(self) -> None:
         self._timer.stop()
-        self._start_after_trigger = False
         self.telemetry.disconnect()
-        self.trigger.disconnect()
         before = self._state.connection
         self._deliver()
         self.stop_stream()
@@ -455,12 +436,6 @@ class CaptureService(QObject):
             if self._history is not None:
                 self._history.close()
             self.finished.emit()
-
-    @Slot(object)
-    def _trigger_changed(self, state):
-        if self._start_after_trigger and not state.busy:
-            self._start_after_trigger = False
-            self.start()
 
     @Slot(object)
     def _sample(self, sample):
