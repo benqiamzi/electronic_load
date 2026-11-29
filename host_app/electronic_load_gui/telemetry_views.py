@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QMenu, QMessageBox, QPushButton, QSplitter, QToolButton, QVBoxLayout, QWidget,
 )
 
+from .measurement_waveforms import MeasurementWaveforms
 from .services.telemetry_service import TelemetryState
 from .theme import PLACEHOLDER
 
@@ -34,7 +35,8 @@ class MeasurementPage(QWidget):
         ))
         cc = self._panel(panels, "CC Lines", (
             ("dut_cc1", "DUT CC1"), ("dut_cc2", "DUT CC2"),
-            ("usds_cc1", "USDS CC1"), ("usds_cc2", "USDS CC2"), ("active_cc", "活动通道"),
+            ("usds_cc1", "USDS CC1"), ("usds_cc2", "USDS CC2"),
+            ("role", "CC 角色"), ("attach", "连接状态"), ("active_cc", "活动通道"),
         ))
         accumulator = self._panel(panels, "Accumulator", (
             ("elapsed_us", "累计时间"), ("charge_mah", "累计电荷"), ("energy_mwh", "累计能量"),
@@ -72,8 +74,10 @@ class MeasurementPage(QWidget):
             form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self._splitter = panels
         self._setup_layout_menu(header)
-        layout.addStretch()
+        self.waveforms = MeasurementWaveforms(self)
+        layout.addWidget(self.waveforms, 1)
         device.telemetry_changed.connect(self.update_state)
+        device.telemetry_sampled.connect(self.waveforms.add_sample)
         self._clock = QTimer(self, interval=500)
         self._clock.timeout.connect(self._render)
         self._clock.start()
@@ -145,6 +149,10 @@ class MeasurementPage(QWidget):
 
     @Slot(object)
     def update_state(self, state):
+        if self._state.available and not state.available:
+            self.waveforms.clear()
+        elif state.sample is None and self._state.sample is not None:
+            self.waveforms.break_line()
         for key, (spin, _) in self._thresholds.items():
             value = getattr(state, key)
             if value is not None and value != getattr(self._state, key):
@@ -165,6 +173,8 @@ class MeasurementPage(QWidget):
                           elapsed_us=f"{sample.elapsed_us / 1e6:.3f} s",
                           charge_mah=f"{sample.charge_mah} mAh", energy_mwh=f"{sample.energy_mwh} mWh")
         role = state.role
+        if role:
+            values.update(role=role.role, attach=role.attach)
         if role and role.attach == "ATTACHED":
             values["active_cc"] = f"{role.source_port} {role.source_cc} / {role.sink_port} {role.sink_cc}"
         if state.protection:

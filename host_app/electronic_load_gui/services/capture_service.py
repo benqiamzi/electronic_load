@@ -12,7 +12,7 @@ from ..devices.drpd.device import DrpdDevice
 from .analysis_service import AnalysisService
 from .capture_file import CaptureJournal, CaptureSnapshot
 from .log_service import LogService
-from .telemetry_service import TelemetryService
+from .telemetry_service import BusRole, Protection, TelemetryService
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +41,9 @@ class DeviceState:
     port: str = ""
     identity: str = ""
     firmware: str = ""
+    role: str = ""
+    attach: str = ""
+    role_changing: bool = False
     sink_state: str = ""
     device_capture: bool | None = None
     capture: str = "idle"
@@ -101,10 +104,11 @@ class CaptureService(QObject):
         self.telemetry = TelemetryService(
             self._protocol,
             lambda: self._state.connection == "connected" and self._state.capture in ("idle", "running")
-            and self._waiting is None,
+            and not self._state.role_changing and self._waiting is None,
             self,
         )
         self.telemetry.sampled.connect(self._sample)
+        self.telemetry.changed.connect(self._telemetry_status)
         self._timer = QTimer(self, interval=60)
         self._timer.timeout.connect(self._poll)
         self._capture.capture_received.connect(self._receive)
@@ -158,8 +162,33 @@ class CaptureService(QObject):
 
     @Slot()
     def refresh_status(self) -> None:
-        if self._state.connection != "connected":
+        if self._state.connection != "connected" or self._state.role_changing:
             return
+        if self._state.capture == "idle":
+            self._protocol.query_text("BUS:CC:CAP:EN?", self._refresh_capture_switch,
+                                      errback=self._error, key="ui-capture-switch")
+            self._capture.get_capture_count(errback=self._error)
+        self._protocol.query_text("BUS:CC:ROLE?", self._refresh_role, errback=self._error, key="ui-bus-role")
+
+    def _refresh_capture_switch(self, value: str) -> None:
+        if self._state.capture != "idle":
+            return
+        if value in ("ON", "OFF"):
+            self._publish(device_capture=value == "ON", last_communication=self._now())
+        else:
+            self._publish(device_capture=None)
+            self._error(f"DRPD 返回了未知捕获开关状态：{value}")
+
+    def _refresh_role(self, value: str) -> None:
+        if self._state.role_changing:
+            return
+        role = BusRole.parse(value)
+        self._publish(role=role.role, attach=role.attach, last_communication=self._now())
+        self.telemetry.update_role(role)
+        if role.role != "SINK":
+            self._publish(sink_state="", epr_config="", firmware_epr_count=None)
+            return
+
         def sink_status(value):
             self._publish(sink_state=value, last_communication=self._now())
 
@@ -175,14 +204,49 @@ class CaptureService(QObject):
         self._protocol.query_text("SINK:EPR:EN?", epr_state, errback=self._error, key="ui-epr-state")
         self._protocol.query_text("SINK:CAP:EPR:COUNT?", epr_count, errback=self._error, key="ui-epr-count")
 
+    @Slot(str)
+    def set_bus_role(self, target: str) -> None:
+        state = self._state
+        if (target not in ("OBSERVER", "SINK") or target == state.role or state.connection != "connected"
+                or state.capture != "idle" or state.device_capture is not False or state.role_changing):
+            return
+        self._publish(role_changing=True, error="")
+
+        def failed(error):
+            self._publish(role_changing=False)
+            self._error(error)
+
+        def role_received(value):
+            role = BusRole.parse(value)
+            if role.role != target:
+                failed(f"角色读回为 {role.role}，请求为 {target}")
+                return
+
+            def completed(line):
+                protection = Protection.parse(line)
+                self._publish(role_changing=False, role=role.role, attach=role.attach,
+                              sink_state="", epr_config="", firmware_epr_count=None)
+                self.telemetry.update_role(role, protection)
+                if protection.status != "ENABLED":
+                    self._error(f"{role.role} 已读回，VBUS 状态为 {protection.status}")
+                self.refresh_status()
+
+            self._protocol.query_text("BUS:VBUS:STAT?", completed, errback=failed)
+
+        def written():
+            self._protocol.query_text("BUS:CC:ROLE?", role_received, errback=failed)
+
+        self._protocol.command(f"BUS:CC:ROLE {target}", callback=written, errback=failed)
+
     @Slot()
     def query_source(self) -> None:
-        if self._state.capture == "running":
+        if self._state.capture == "running" and self._state.sink_state == "PE_SNK_READY":
             self._protocol.command("SINK:INQ GET_SOURCE_CAP", errback=self._error, key="ui-source-inquiry")
 
     @Slot()
     def start(self) -> None:
-        if self._state.connection != "connected" or self._state.capture != "idle" or self._closing:
+        if (self._state.connection != "connected" or self._state.capture != "idle"
+                or self._state.role_changing or self._closing):
             return
         if self._disk_failed:
             self._error("捕获文件写入失败。请保存可读部分并清空本次捕获后重试。")
@@ -429,6 +493,7 @@ class CaptureService(QObject):
         self._analysis.reset()
         self._publish(connection="disconnected" if expected and before != "error" else "error",
                       port="", capture="idle", device_capture=None, queue=None, waiting_for_ui=False, sink_state="",
+                      identity="", firmware="", role="", attach="", role_changing=False,
                       cycle_ns=None, epr_config="", firmware_epr_count=None,
                       epr_observed=False, epr_pdo_count=0)
         if self._closing:
@@ -438,7 +503,18 @@ class CaptureService(QObject):
             self.finished.emit()
 
     @Slot(object)
+    def _telemetry_status(self, state):
+        role = state.role
+        if role is None or self._state.connection != "connected" or self._state.role_changing:
+            return
+        if role.role == "SINK":
+            self._publish(role=role.role, attach=role.attach)
+        else:
+            self._publish(role=role.role, attach=role.attach, sink_state="", epr_config="", firmware_epr_count=None)
+
+    @Slot(object)
     def _sample(self, sample):
+        self._publish(last_communication=sample.received_at.astimezone().strftime("%H:%M:%S"))
         if self._state.capture == "running" and self._session_id:
             if self._last_sample_us is not None and sample.timestamp_us < self._last_sample_us:
                 self._error("设备时钟已重置，已停止当前捕获")

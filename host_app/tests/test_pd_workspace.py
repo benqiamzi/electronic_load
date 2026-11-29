@@ -1,5 +1,6 @@
 from collections import deque
 import csv
+from math import isnan
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkstemp
 from time import monotonic
@@ -15,6 +16,7 @@ from electronic_load_gui.devices.drpd.protocol_client import DrpdProtocolClient
 from electronic_load_gui.main_window import MainWindow
 from electronic_load_gui.services.capture_file import CaptureJournal, CaptureReader
 from electronic_load_gui.services.log_service import Annotation
+from electronic_load_gui.services.telemetry_service import AnalogSample
 from electronic_load_gui.services.trigger_service import TriggerService
 from electronic_load_gui.pd_views import CaptureTableModel
 from protocol_m7_fixtures import parse_wire, synthetic_mixed_wire
@@ -36,6 +38,7 @@ class SimulatedDrpdTransport(QObject):
         self.enabled = False
         self.opens = 0
         self.commands = []
+        self.role = "SINK"
         self.remove_device.connect(self.unplug)
 
     def open(self, port):
@@ -61,7 +64,7 @@ class SimulatedDrpdTransport(QObject):
                      "BUS:CC:CAP:EN?": "ON" if self.enabled else "OFF", "SINK:STATUS?": "PE_SNK_READY",
                      "SINK:EPR:EN?": "ON", "SINK:CAP:EPR:COUNT?": "0", "BUS:CC:CAP:COUNT?": str(len(self.queue)),
                      "MEAS:ALL?": "4974734490,5.11,0.00,1.72,0.01,0.01,0.01,2.95,0.01,1.63,4974731430,6,34",
-                     "BUS:CC:ROLE?": "SINK,ATTACHED,DUT,CC1,USDS,CC1", "BUS:VBUS:STAT?": "ENABLED,NONE,NONE",
+                     "BUS:CC:ROLE?": f"{self.role},ATTACHED,DUT,CC1,USDS,CC1", "BUS:VBUS:STAT?": "ENABLED,NONE,NONE",
                      "BUS:VBUS:OVPT?": "48", "BUS:VBUS:OCPT?": "5", "SINK:STATUS:ERROR?": "0",
                      "TRIG:STAT?": "IDLE", "TRIG:EV:COUNT?": "0", "TRIG:EV:TYPE?": "OFF",
                      "TRIG:EV:THRESH?": "1", "TRIG:EV:SEND?": "ANY", "TRIG:EV:MSGTYPE:FILT?": "",
@@ -75,6 +78,8 @@ class SimulatedDrpdTransport(QObject):
                 self.enabled = True
             elif command == "BUS:CC:CAP:EN OFF":
                 self.enabled = False
+            elif command.startswith("BUS:CC:ROLE "):
+                self.role = command.split()[-1]
             elif command == "SINK:INQ GET_SOURCE_CAP" and self.enabled:
                 self.queue.extend(self.wires)
             return self.is_open
@@ -245,6 +250,62 @@ class PdWorkspaceTests(unittest.TestCase):
         self.transport.remove_device.emit()
         self.wait(lambda: self.ws._telemetry.sample is None)
         self.assertEqual(self.ws.measurements._values["voltage"].text(), "—")
+
+    def test_measurement_page_draws_live_samples_before_packet_capture(self):
+        self.window.show()
+        self.window.workspace_manager.select(1)
+        self.ws.navigation.setCurrentRow(8)
+        page = self.ws.measurements
+        self.assertIs(self.ws.pages.currentWidget(), page)
+        self.assertTrue(page.waveforms.isVisible())
+        self.ws.device.connect_port("COM99")
+        self.wait(lambda: self.ws._telemetry.sample is not None and len(page.waveforms._samples) == 1)
+        self.assertEqual(self.ws.device.state.capture, "idle")
+        self.assertEqual(page._values["voltage"].text(), "5.11 V")
+        charged = AnalogSample.parse("4975234490,5.10,-0.20,1.72,0,0,0,2.95,0,1.63,4000,12,50")
+        self.ws.device.telemetry_sampled.emit(charged)
+        currents = page.waveforms._curves[1].getData()[1]
+        powers = page.waveforms._curves[2].getData()[1]
+        self.assertEqual(list(currents), [0.0, -0.20])
+        self.assertAlmostEqual(powers[-1], -1.02)
+        delayed = AnalogSample.parse("4978234490,5.10,0.10,1.72,0,0,0,2.95,0,1.63,4000,12,50")
+        self.ws.device.telemetry_sampled.emit(delayed)
+        self.assertTrue(isnan(page.waveforms._curves[1].getData()[1][-2]))
+        self.transport.remove_device.emit()
+        self.wait(lambda: not page.waveforms._samples and not self.ws._telemetry.available)
+        self.assertEqual(page._values["voltage"].text(), "—")
+
+    def test_observer_connection_reads_status_without_sink_queries(self):
+        self.window.workspace_manager.select(1)
+        self.ws.device._start_worker()
+        self.transport.role = "OBSERVER"
+        self.ws.device.connect_port("COM99")
+        self.wait(lambda: self.ws.device.state.role == "OBSERVER" and self.ws._telemetry.role is not None)
+        self.assertEqual(self.ws.device.state.queue, 0)
+        self.assertEqual(self.ws.device.state.device_capture, False)
+        self.assertEqual(self.ws.device.state.sink_state, "")
+        self.assertFalse(any(command.startswith("SINK:") for command in self.transport.commands))
+
+    def test_switching_to_observer_keeps_polling_and_passive_capture(self):
+        self.ws.device.connect_port("COM99")
+        self.wait(lambda: self.ws.device.state.sink_state == "PE_SNK_READY" and self.ws._telemetry.role is not None)
+        self.ws.device.set_bus_role.emit("OBSERVER")
+        self.wait(lambda: self.ws.device.state.role == "OBSERVER" and not self.ws.device.state.role_changing)
+        self.assertEqual(self.ws._telemetry.role.role, "OBSERVER")
+        self.assertEqual(self.ws._telemetry.protection.status, "ENABLED")
+        self.assertEqual(self.ws.device.state.sink_state, "")
+        self.ws.device.start_capture.emit()
+        self.wait(lambda: self.ws.device.state.capture == "running")
+        self.assertFalse(self.ws.query.isEnabled())
+        self.ws.device.set_bus_role.emit("SINK")
+        self.ws.device.stop_capture.emit()
+        self.wait(lambda: self.ws.device.state.capture == "idle")
+        commands = self.transport.commands
+        after_switch = commands[commands.index("BUS:CC:ROLE OBSERVER") + 1:]
+        self.assertIn("BUS:CC:ROLE?", after_switch)
+        self.assertIn("BUS:VBUS:STAT?", after_switch)
+        self.assertNotIn("BUS:CC:ROLE SINK", after_switch)
+        self.assertFalse(any(command.startswith("SINK:") for command in after_switch))
 
     def test_deferred_trigger_service_in_isolation(self):
         transport = SimulatedDrpdTransport(self.window, ())
