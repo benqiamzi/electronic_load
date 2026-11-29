@@ -1,33 +1,48 @@
 import logging
 import os
+from enum import IntEnum
 from pathlib import Path
 from tempfile import mkstemp
 
-from PySide6.QtCore import QModelIndex, QRegularExpression, QSettings, QStandardPaths, QThread, QTimer, Qt, Signal, Slot
-from PySide6.QtGui import QRegularExpressionValidator
+from PySide6.QtCore import QModelIndex, QRegularExpression, QSettings, QSignalBlocker, QStandardPaths, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtGui import QAction, QActionGroup, QRegularExpressionValidator
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
-    QListWidget, QMenu, QMessageBox, QProgressBar, QPushButton, QSplitter, QStackedWidget,
+    QMenu, QMessageBox, QProgressBar, QPushButton, QSplitter, QStackedWidget,
     QTableView, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .history_views import HistoryPage
+from .inquiry_views import SourceInquiryMenu
 from .pd_views import CaptureFilter, CaptureTableModel, CRC_TEXT, PacketDetails, STATUS_TEXT
 from .services.capture_service import DeviceState
 from .services.device_service import DeviceService
 from .services.export_service import ExportJob
+from .services.inquiry_readback import decode_readback
 from .services.log_service import Annotation
 from .services.replay_service import ReplayService, ReplayState
 from .services.telemetry_service import TelemetryState
 from .telemetry_views import MeasurementPage
-from .sink_views import SinkCapabilitiesPage
+from .sink_views import SinkPdoDialog
 from .theme import PLACEHOLDER, set_tone
 from .timestrip import Timestrip
 
 
-_NAV = ("设备连接", "实时捕获", "协议分析", "PDO/RDO", "VDM/VDO", "Extended/EPR", "诊断", "离线回放",
-        "电量与波形", "Timestrip", "历史日志", "Sink PDO")
-_DETAIL_TABS = {2: 0, 3: 2, 4: 3, 5: 4, 6: 5}
+class PdPage(IntEnum):
+    DEVICE = 0
+    OVERVIEW = 1
+    ANALYSIS = 2
+    POWER = 3
+    VDM = 4
+    EXTENDED = 5
+    DIAGNOSTICS = 6
+    REPLAY = 7
+    MEASUREMENT = 8
+    TIMESTRIP = 9
+    HISTORY = 10
+
+
+_DETAIL_TABS = {PdPage.ANALYSIS: 0, PdPage.POWER: 2, PdPage.VDM: 3, PdPage.EXTENDED: 4, PdPage.DIAGNOSTICS: 5}
 _REPLAY_TEXT = {"idle": "尚未打开文件", "ready": "就绪", "playing": "回放中", "paused": "已暂停",
                 "ended": "回放完成", "error": "文件错误"}
 _CONNECTION_TEXT = {"disconnected": "未连接", "connecting": "正在连接", "connected": "已连接",
@@ -49,6 +64,12 @@ def _button(text, callback, *, primary=False) -> QPushButton:
         button.setProperty("variant", "primary")
     button.clicked.connect(callback)
     return button
+
+
+def _action(parent, text, callback) -> QAction:
+    action = QAction(text, parent)
+    action.triggered.connect(lambda _checked: callback())
+    return action
 
 
 def _combo(items, name) -> QComboBox:
@@ -94,6 +115,12 @@ class UsbPdWorkspace(QWidget):
         self.live_model = CaptureTableModel(self)
         self.replay_model = CaptureTableModel(self)
         self._dataset = "live"
+        self._page_actions = {}
+        self._page_menus = {}
+        self._mode_actions = {}
+        self._sink_requesting = False
+        self.source_menu = SourceInquiryMenu(self.device, self)
+        self.current_page = PdPage.OVERVIEW
         self._selected = {"live": None, "replay": None}
         self._file_thread = None
         self._file_worker = None
@@ -110,6 +137,8 @@ class UsbPdWorkspace(QWidget):
         self._build()
         self.device.changed.connect(self._device_changed)
         self.device.telemetry_changed.connect(self._telemetry_changed)
+        self.device.sink_capabilities_changed.connect(self._sink_changed)
+        self.device.source_inquiry_changed.connect(self._source_inquiry_result)
         self.device.session_sample.connect(self.timestrip.add_sample)
         self.device.history_error.connect(self._notice)
         self.device.stream_changed.connect(self._stream_changed)
@@ -125,34 +154,99 @@ class UsbPdWorkspace(QWidget):
         self._device_changed(self.device.state)
         self._replay_changed(self._replay)
         try:
-            page = int(self.settings.value("pd/page", 0))
+            page = PdPage(int(self.settings.value("pd/page", int(PdPage.OVERVIEW))))
         except (TypeError, ValueError):
-            page = 0
-        self.navigation.setCurrentRow(page if 0 <= page < len(_NAV) else 0)
+            page = PdPage.OVERVIEW
+        self.show_page(page)
 
     def _build(self) -> None:
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(16, 12, 16, 12)
-        outer.setSpacing(10)
-        self.navigation = QListWidget()
-        self.navigation.setObjectName("workspaceNavigation")
-        self.navigation.setAccessibleName("USB PD 页面")
-        self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.navigation.addItems(_NAV)
-        self.navigation.setFixedWidth(146)
-        outer.addWidget(self.navigation)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 10, 16, 12)
         self.pages = QStackedWidget()
-        self.pages.addWidget(self._build_device_page())
-        self.pages.addWidget(self._build_analyzer())
+        self.device_page = self._build_device_page()
+        self.pages.addWidget(self.device_page)
+        self.dashboard = QSplitter(Qt.Orientation.Vertical)
+        self.dashboard.setChildrenCollapsible(False)
         self.measurements = MeasurementPage(self.device, self.settings)
-        self.pages.addWidget(self.measurements)
+        self.message_panel = self._build_analyzer()
+        self.dashboard.addWidget(self.measurements)
+        self.dashboard.addWidget(self.message_panel)
+        self.dashboard.setStretchFactor(0, 3)
+        self.dashboard.setStretchFactor(1, 2)
+        self.dashboard.splitterMoved.connect(self._save_dashboard_layout)
+        self.pages.addWidget(self.dashboard)
         self.history = HistoryPage(lambda: self.device.state.capture != "idle", self._history_replay_path)
         self.history.request.connect(self._request_history)
         self.pages.addWidget(self.history)
-        self.sink_pdos = SinkCapabilitiesPage(self.device)
-        self.pages.addWidget(self.sink_pdos)
+        self.pdo_dialog = SinkPdoDialog(self.device, self)
         outer.addWidget(self.pages, 1)
-        self.navigation.currentRowChanged.connect(self._navigate)
+
+    def add_toolbar_actions(self, toolbar, before):
+        page_group = QActionGroup(self)
+        actions = []
+
+        def page_action(page, label):
+            action = QAction(label, page_group)
+            action.setCheckable(True)
+            action.triggered.connect(lambda: self.show_page(page))
+            self._page_actions[page] = action
+            return action
+
+        def menu_button(label, entries=()):
+            menu = QMenu(self)
+            button = QToolButton()
+            button.setText(label)
+            button.setMenu(menu)
+            button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            for page, title in entries:
+                menu.addAction(page_action(page, title))
+                self._page_menus[page] = button
+            actions.append(toolbar.insertWidget(before, button))
+            return menu
+
+        overview = page_action(PdPage.OVERVIEW, "总览")
+        toolbar.insertAction(before, overview)
+        actions.append(overview)
+        menu_button("设备", ((PdPage.DEVICE, "设备连接"),))
+        mode = menu_button("模式")
+        self._mode_button = toolbar.widgetForAction(actions[-1])
+        self._mode_button.setAccessibleName("DRPD 模式")
+        for target in ("SINK", "OBSERVER"):
+            action = _action(mode, target, lambda role=target: self._confirm_bus_role(role))
+            action.setCheckable(True)
+            mode.addAction(action)
+            self._mode_actions[target] = action
+        mode.addSeparator()
+        self.pdo_action = _action(mode, "PDO选择", self.pdo_dialog.open)
+        mode.addAction(self.pdo_action)
+        mode.addMenu(self.source_menu)
+        self._sync_mode(self.device.state)
+        capture = menu_button("捕获")
+        capture.addActions((self.go, self.halt, self.query, self.stream_button))
+        capture.addSeparator()
+        capture.addActions((self.clear_display, self.clear_raw, self.live_export))
+        menu_button("分析", (
+            (PdPage.ANALYSIS, "协议分析"), (PdPage.POWER, "PDO/RDO"), (PdPage.VDM, "VDM/VDO"),
+            (PdPage.EXTENDED, "Extended/EPR"), (PdPage.DIAGNOSTICS, "诊断"), (PdPage.TIMESTRIP, "Timestrip"),
+        ))
+        files = menu_button("文件", ((PdPage.REPLAY, "离线回放"), (PdPage.HISTORY, "历史日志")))
+        files.insertAction(files.actions()[0], _action(files, "打开捕获…", self._choose_file))
+        menu_button("仪表", ((PdPage.MEASUREMENT, "电量与波形"),))
+        toolbar.insertAction(before, self.capture_toggle)
+        toolbar.widgetForAction(self.capture_toggle).setProperty("pdCapture", True)
+        actions.append(self.capture_toggle)
+        self._sync_toolbar_page()
+        return tuple(actions)
+
+    def _sync_toolbar_page(self):
+        if action := self._page_actions.get(self.current_page):
+            action.setChecked(True)
+        for button in set(self._page_menus.values()):
+            active = button is self._page_menus.get(self.current_page)
+            if button.property("pdActive") != active:
+                button.setProperty("pdActive", active)
+                button.style().unpolish(button)
+                button.style().polish(button)
 
     def _build_device_page(self) -> QWidget:
         page = QWidget()
@@ -171,8 +265,7 @@ class UsbPdWorkspace(QWidget):
         self.refresh = _button("刷新串口", self.refresh_ports)
         self.connect_button = _button("连接", self._toggle_connection, primary=True)
         self.status_button = _button("读取设备状态", self.device.refresh_status.emit)
-        self.role_button = _button("切换到 OBSERVER…", self._toggle_bus_role)
-        for widget in (serial, self.port_combo, self.refresh, self.connect_button, self.status_button, self.role_button):
+        for widget in (serial, self.port_combo, self.refresh, self.connect_button, self.status_button):
             row.addWidget(widget)
         row.addStretch()
         body.addLayout(row)
@@ -201,20 +294,14 @@ class UsbPdWorkspace(QWidget):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(7)
-        self.live_controls = QWidget()
-        row = QHBoxLayout(self.live_controls)
-        row.setContentsMargins(0, 0, 0, 0)
-        self.go = _button("开始捕获", self.device.start_capture.emit, primary=True)
-        self.halt = _button("停止捕获", self.device.stop_capture.emit)
-        self.query = _button("读取源能力", self.device.query_source.emit)
-        self.clear_display = _button("清空显示", self._hide_rows)
-        self.clear_raw = _button("清空本次捕获", self._clear_capture)
-        self.stream_button = _button("实时 CSV…", self._toggle_stream)
-        for button in (self.go, self.halt, self.query, self.clear_display, self.clear_raw, self.stream_button):
-            row.addWidget(button)
-        row.addStretch()
-        row.addWidget(self._export_menu("live"))
-        layout.addWidget(self.live_controls)
+        self.go = _action(self, "开始捕获", self._start_capture)
+        self.halt = _action(self, "停止捕获", self.device.stop_capture.emit)
+        self.query = _action(self, "读取源能力", lambda: self.source_menu.send("GET_SOURCE_CAP"))
+        self.clear_display = _action(self, "清空显示", self._hide_rows)
+        self.clear_raw = _action(self, "清空本次捕获", self._clear_capture)
+        self.stream_button = _action(self, "实时 CSV…", self._toggle_stream)
+        self.capture_toggle = _action(self, "开始捕获", self._toggle_capture)
+        self.live_export = self._export_menu("live").menuAction()
 
         self.replay_controls = QWidget()
         row = QHBoxLayout(self.replay_controls)
@@ -234,13 +321,24 @@ class UsbPdWorkspace(QWidget):
         for button in (self.open_button, self.play, self.pause, self.stop_replay, self.step, self.speed, self.progress):
             row.addWidget(button)
         row.addStretch()
-        row.addWidget(self._export_menu("replay"))
+        self.replay_export = QToolButton()
+        self.replay_export.setText("保存 / 导出")
+        self.replay_export.setMenu(self._export_menu("replay"))
+        self.replay_export.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        row.addWidget(self.replay_export)
         layout.addWidget(self.replay_controls)
 
+        heading = QHBoxLayout()
+        self.message_title = _label("捕获消息", "heading")
+        heading.addWidget(self.message_title)
         self.capture_summary = _label()
         self.capture_summary.setWordWrap(True)
-        layout.addWidget(self.capture_summary)
-        layout.addLayout(self._build_filters())
+        heading.addWidget(self.capture_summary, 1)
+        self._add_analyzer_tools(heading)
+        layout.addLayout(heading)
+        self.filter_panel = QWidget()
+        self.filter_panel.setLayout(self._build_filters())
+        layout.addWidget(self.filter_panel)
         self.filter = CaptureFilter(self)
         self.filter.setSourceModel(self.live_model)
         self.table = QTableView()
@@ -259,6 +357,7 @@ class UsbPdWorkspace(QWidget):
         self.table.setSortingEnabled(True)
         self.table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
         self.table.selectionModel().currentChanged.connect(self._current_changed)
+        self.table.doubleClicked.connect(self._open_message_details)
         self.details = PacketDetails()
         split = QSplitter(Qt.Orientation.Vertical)
         self.analyzer_split = split
@@ -294,6 +393,7 @@ class UsbPdWorkspace(QWidget):
         self.receiver_filter = _combo([("全部接收端", ""), *roles], "接收端过滤")
         events = [(name, name) for name in ("Attach", "Detach", "Hard Reset", "Cable Reset", "Protocol Error",
                                             "Sync Trigger", "OVP", "OCP", "Sink Error", "Sink Warning", "Firmware Event")]
+        events.append(("源端查询回读", "Source Inquiry"))
         self.event_filter = _combo([("全部事件", ""), *events], "事件过滤")
         self.flag_filter = _combo([("全部标注", False), ("仅已标记", True)], "标记过滤")
         self.keyword = QLineEdit(placeholderText="搜索消息、SVID、原始字或诊断代码")
@@ -320,28 +420,35 @@ class UsbPdWorkspace(QWidget):
         second.addWidget(_button("定位", self._find_first))
         second.addWidget(_button("清除过滤", self._clear_filters))
         third.addStretch()
-        self.flag_button = _button("标记", self._flag_record)
-        self.note_button = _button("备注…", self._note_record)
-        self.flag_button.setEnabled(False)
-        self.note_button.setEnabled(False)
-        third.addWidget(self.flag_button)
-        third.addWidget(self.note_button)
-        self.layout_button = QToolButton()
-        self.layout_button.setText("布局")
-        self.layout_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        menu = QMenu(self.layout_button)
-        self._list_action = self._pane_action(menu, "显示报文列表", "list")
-        self._detail_action = self._pane_action(menu, "显示报文详情", "details")
-        self._timeline_action = self._pane_action(menu, "显示 Timestrip", "timeline")
-        menu.addAction("恢复默认", self._reset_analyzer_layout)
-        self.layout_button.setMenu(menu)
-        third.addWidget(self.layout_button)
         filters = QVBoxLayout()
+        filters.setContentsMargins(0, 0, 0, 0)
         filters.setSpacing(5)
         filters.addLayout(first)
         filters.addLayout(second)
         filters.addLayout(third)
         return filters
+
+    def _add_analyzer_tools(self, heading):
+        self.flag_button = _button("标记", self._flag_record)
+        self.note_button = _button("备注…", self._note_record)
+        self.flag_button.setEnabled(False)
+        self.note_button.setEnabled(False)
+        heading.addWidget(self.flag_button)
+        heading.addWidget(self.note_button)
+        self.layout_button = QToolButton()
+        self.layout_button.setText("布局")
+        self.layout_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(self.layout_button)
+        self._filter_action = menu.addAction("显示筛选区")
+        self._filter_action.setCheckable(True)
+        self._filter_action.toggled.connect(self._show_analyzer_filters)
+        menu.addSeparator()
+        self._list_action = self._pane_action(menu, "显示报文列表", "list")
+        self._detail_action = self._pane_action(menu, "显示报文详情", "details")
+        self._timeline_action = self._pane_action(menu, "显示 Timestrip", "timeline")
+        menu.addAction("恢复默认", self._reset_analyzer_layout)
+        self.layout_button.setMenu(menu)
+        heading.addWidget(self.layout_button)
 
     def _pane_action(self, menu, label, key):
         action = menu.addAction(label)
@@ -350,53 +457,65 @@ class UsbPdWorkspace(QWidget):
         action.toggled.connect(lambda visible: self._show_analyzer_pane(key, visible))
         return action
 
-    def _export_menu(self, dataset: str) -> QToolButton:
-        button = QToolButton()
-        button.setText("保存 / 导出")
-        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        menu = QMenu(button)
+    def _export_menu(self, dataset: str) -> QMenu:
+        menu = QMenu("保存 / 导出", self)
         for label, kind in (("原始捕获…", "raw"), ("CSV 摘要…", "csv"), ("JSON 详情…", "json"), ("诊断报告…", "diagnostics")):
             action = menu.addAction(label)
             action.triggered.connect(lambda checked=False, value=kind: self._choose_export(dataset, value))
-        button.setMenu(menu)
-        if dataset == "live":
-            self.live_export = button
-        else:
-            self.replay_export = button
-        return button
+        return menu
 
-    @Slot(int)
-    def _navigate(self, row: int) -> None:
-        if row < 0:
-            return
-        self.settings.setValue("pd/page", row)
-        self.pages.setCurrentIndex({8: 2, 10: 3, 11: 4}.get(row, int(row != 0)))
-        if row == 10:
+    def show_page(self, page: PdPage) -> None:
+        self.current_page = page
+        self.settings.setValue("pd/page", int(page))
+        self._sync_toolbar_page()
+        widget = {PdPage.DEVICE: self.device_page, PdPage.HISTORY: self.history}.get(page, self.dashboard)
+        self.pages.setCurrentWidget(widget)
+        if page == PdPage.HISTORY:
             self.history.refresh()
-        if row in (0, 8, 10, 11):
+        if widget is not self.dashboard:
             return
-        self.timestrip.setVisible(row == 9 and self._timeline_action.isChecked())
-        self.table.setVisible(self._list_action.isChecked())
-        self.details.setVisible(self._detail_action.isChecked())
-        self._restore_analyzer_layout()
-        if row == 9:
-            self._refresh_timeline()
-        if row == 1:
+        overview = page == PdPage.OVERVIEW
+        measurement = page == PdPage.MEASUREMENT
+        self.measurements.setVisible(overview or measurement)
+        self.message_panel.setVisible(not measurement)
+        if overview or measurement:
+            self.measurements.set_compact(overview)
+        if measurement:
+            return
+        self._restore_analyzer_filters()
+        self.timestrip.setVisible(page == PdPage.TIMESTRIP and self._timeline_action.isChecked())
+        self.table.setVisible(overview or self._list_action.isChecked())
+        self.details.setVisible(not overview and self._detail_action.isChecked())
+        if overview:
             self._show_dataset("live")
-        elif row == 7:
+            default = [360, 235]
+            saved = self.settings.value("pd/layout-v2/overview-split", default, type=list)
+            if len(saved) == 2 and all(str(value).isdigit() for value in saved):
+                self.dashboard.setSizes([int(value) for value in saved])
+            else:
+                self.dashboard.setSizes(default)
+        else:
+            self._restore_analyzer_layout()
+        if page == PdPage.REPLAY:
             self._show_dataset("replay")
-        if row in _DETAIL_TABS:
-            self.details.setCurrentIndex(_DETAIL_TABS[row])
+        if page in _DETAIL_TABS:
+            self.details.setCurrentIndex(_DETAIL_TABS[page])
         self._apply_filter()
+        if page == PdPage.TIMESTRIP:
+            self._refresh_timeline()
+
+    def _save_dashboard_layout(self):
+        if self.current_page == PdPage.OVERVIEW:
+            self.settings.setValue("pd/layout-v2/overview-split", self.dashboard.sizes())
 
     def _layout_key(self):
-        return "pd/layout-v1/" + ("timestrip-split" if self.navigation.currentRow() == 9 else "message-split")
+        return "pd/layout-v1/" + ("timestrip-split" if self.current_page == PdPage.TIMESTRIP else "message-split")
 
     def _save_analyzer_layout(self, *_):
         self.settings.setValue(self._layout_key(), self.analyzer_split.sizes())
 
     def _restore_analyzer_layout(self):
-        default = [190, 130, 280] if self.navigation.currentRow() == 9 else [340, 260, 0]
+        default = [190, 130, 280] if self.current_page == PdPage.TIMESTRIP else [340, 260, 0]
         saved = self.settings.value(self._layout_key(), default, type=list)
         if len(saved) == 3 and all(str(value).isdigit() for value in saved):
             self.analyzer_split.setSizes([int(value) for value in saved])
@@ -406,11 +525,24 @@ class UsbPdWorkspace(QWidget):
     def _show_analyzer_pane(self, key, visible):
         self.settings.setValue(f"pd/layout-v1/{key}", visible)
         if key == "timeline":
-            self.timestrip.setVisible(visible and self.navigation.currentRow() == 9)
+            self.timestrip.setVisible(visible and self.current_page == PdPage.TIMESTRIP)
             if visible:
                 self._refresh_timeline()
-        else:
+        elif self.current_page != PdPage.OVERVIEW:
             {"list": self.table, "details": self.details}[key].setVisible(visible)
+
+    def _filter_layout_key(self):
+        return "pd/layout-v2/overview-filters" if self.current_page == PdPage.OVERVIEW else "pd/layout-v1/filters"
+
+    def _show_analyzer_filters(self, visible):
+        self.settings.setValue(self._filter_layout_key(), visible)
+        self.filter_panel.setVisible(visible)
+
+    def _restore_analyzer_filters(self):
+        visible = self.settings.value(self._filter_layout_key(), self.current_page != PdPage.OVERVIEW, type=bool)
+        with QSignalBlocker(self._filter_action):
+            self._filter_action.setChecked(visible)
+        self.filter_panel.setVisible(visible)
 
     def _reset_analyzer_layout(self):
         for key in ("timestrip-split", "message-split"):
@@ -418,6 +550,8 @@ class UsbPdWorkspace(QWidget):
         for key, action in (("list", self._list_action), ("details", self._detail_action), ("timeline", self._timeline_action)):
             action.setChecked(True)
             self.settings.remove(f"pd/layout-v1/{key}")
+        self.settings.remove(self._filter_layout_key())
+        self._restore_analyzer_filters()
         self._restore_analyzer_layout()
 
     def _show_dataset(self, dataset: str) -> None:
@@ -425,7 +559,7 @@ class UsbPdWorkspace(QWidget):
             self._dataset = dataset
             self.filter.setSourceModel(self.live_model if dataset == "live" else self.replay_model)
             self._restore_selection(self._selected[dataset])
-        self.live_controls.setVisible(dataset == "live")
+        self.message_title.setText("捕获消息" if dataset == "live" else "回放消息")
         self.replay_controls.setVisible(dataset == "replay")
         self._update_summary()
 
@@ -450,6 +584,21 @@ class UsbPdWorkspace(QWidget):
         self._update_annotation_buttons(event)
         self._refresh_timeline()
 
+    def _open_message_details(self, index):
+        if self.current_page == PdPage.OVERVIEW:
+            self.table.setCurrentIndex(index)
+            self.show_page(PdPage.ANALYSIS)
+
+    def _start_capture(self):
+        self.show_page(PdPage.OVERVIEW)
+        self.device.start_capture.emit()
+
+    def _toggle_capture(self):
+        if self.halt.isEnabled():
+            self.halt.trigger()
+        else:
+            self.go.trigger()
+
     def _update_annotation_buttons(self, event):
         annotatable = event is not None and len(event.session_id) == 32
         self.flag_button.setEnabled(annotatable)
@@ -458,7 +607,6 @@ class UsbPdWorkspace(QWidget):
             self.flag_button.setText("取消标记" if self.filter.sourceModel().annotation(event).flagged else "标记")
 
     def _apply_filter(self) -> None:
-        page = self.navigation.currentRow()
         self.filter.configure(sop=self.sop_filter.currentData(), message=self.type_filter.text().strip().casefold(),
                               crc=self.crc_filter.currentData(), state=self.state_filter.currentData(),
                               scope=self.scope_filter.currentData(), level=self.level_filter.currentData(),
@@ -466,7 +614,8 @@ class UsbPdWorkspace(QWidget):
                               end=int(self.time_to.text()) if self.time_to.text() else None,
                               sender=self.sender_filter.currentData(), receiver=self.receiver_filter.currentData(),
                               event_type=self.event_filter.currentData(), flagged=self.flag_filter.currentData(),
-                              keyword=self.keyword.text().strip().casefold(), diagnostics_only=page == 6)
+                              keyword=self.keyword.text().strip().casefold(),
+                              diagnostics_only=self.current_page == PdPage.DIAGNOSTICS)
         self._update_summary()
 
     def _find_first(self) -> None:
@@ -485,8 +634,9 @@ class UsbPdWorkspace(QWidget):
         self._apply_filter()
 
     def focus_search(self) -> None:
-        if self.navigation.currentRow() == 0:
-            self.navigation.setCurrentRow(2)
+        if self.pages.currentWidget() is not self.dashboard or self.current_page == PdPage.MEASUREMENT:
+            self.show_page(PdPage.OVERVIEW)
+        self._filter_action.setChecked(True)
         self.keyword.setFocus()
         self.keyword.selectAll()
 
@@ -496,7 +646,7 @@ class UsbPdWorkspace(QWidget):
 
     @Slot()
     def _scan_ports(self) -> None:
-        if self.isVisible() and self.navigation.currentRow() == 0 and self.device.state.connection in ("disconnected", "error"):
+        if self.isVisible() and self.current_page == PdPage.DEVICE and self.device.state.connection in ("disconnected", "error"):
             self.refresh_ports()
 
     @Slot()
@@ -531,8 +681,41 @@ class UsbPdWorkspace(QWidget):
         self._telemetry = state
         self._device_changed(self.device.state)
 
-    def _toggle_bus_role(self) -> None:
-        target = "SINK" if self.device.state.role == "OBSERVER" else "OBSERVER"
+    def _sync_mode(self, state: DeviceState) -> None:
+        if not self._mode_actions:
+            return
+        available = state.can_switch_role and not self._sink_requesting
+        for target, action in self._mode_actions.items():
+            action.setChecked(state.role == target)
+            action.setEnabled(available and state.role != target)
+        if state.role_changing:
+            label = "模式 · 切换中"
+        else:
+            name = {"SINK": "受电", "OBSERVER": "旁路"}.get(state.role)
+            label = f"模式 · {name}" if name else "模式"
+        self._mode_button.setText(label)
+        if self._sink_requesting:
+            hint = "供电档位请求结束后可切换模式"
+        elif state.inquiry_busy:
+            hint = "源端查询结束后可切换模式"
+        elif state.role_changing:
+            hint = "正在读取设备角色"
+        elif state.role:
+            hint = f"当前模式 {state.role}"
+        else:
+            hint = "连接 DRPD 后可切换模式"
+        self._mode_button.setToolTip(hint)
+
+    @Slot(object)
+    def _sink_changed(self, snapshot) -> None:
+        if snapshot.requesting != self._sink_requesting:
+            self._sink_requesting = snapshot.requesting
+            self._device_changed(self.device.state)
+
+    def _confirm_bus_role(self, target: str) -> None:
+        self._sync_mode(self.device.state)
+        if not self._mode_actions[target].isEnabled():
+            return
         message = (
             "切换会结束 DRPD 当前的 Sink 协商，接通 DUT 和 USDS 的 VBUS，并将角色保存到设备设置。"
             "直通后由两端设备协商，VBUS 可能升到高于 5 V。请先确认两端额定值和供电限制。"
@@ -553,14 +736,21 @@ class UsbPdWorkspace(QWidget):
         self.refresh.setEnabled(not connected and not busy)
         self.port_combo.setEnabled(not connected and not busy)
         self.status_button.setEnabled(connected and not state.role_changing)
-        target = "SINK" if state.role == "OBSERVER" else "OBSERVER"
-        self.role_button.setText("正在读回角色…" if state.role_changing else f"切换到 {target}…")
-        self.role_button.setEnabled(connected and not active and state.device_capture is False
-                                    and bool(state.role) and not state.role_changing)
+        self._sync_mode(state)
         self.go.setEnabled(connected and not active and not state.role_changing and not self._history_restoring)
         self.stream_button.setEnabled(connected)
         self.halt.setEnabled(state.capture in ("running", "starting"))
-        self.query.setEnabled(state.capture == "running" and state.sink_state == "PE_SNK_READY")
+        if self.halt.isEnabled():
+            capture_text = self.halt.text()
+        elif active:
+            capture_text = _CAPTURE_TEXT[state.capture]
+        else:
+            capture_text = self.go.text()
+        self.capture_toggle.setText(capture_text)
+        self.capture_toggle.setEnabled(self.go.isEnabled() or self.halt.isEnabled())
+        can_inquire = state.can_inquire_source and not self._sink_requesting
+        self.source_menu.set_available(can_inquire)
+        self.query.setEnabled(can_inquire)
         self.clear_raw.setEnabled(not active and not self._exporting and state.count > 0)
         self.live_export.setEnabled(not self._exporting and state.count > 0)
         self.clear_display.setEnabled(self.live_model.rowCount() > 0)
@@ -621,10 +811,28 @@ class UsbPdWorkspace(QWidget):
     def _live_batch(self, batch, token: int) -> None:
         try:
             if not self._closing:
+                selected = self._current_event() if self._dataset == "live" else None
                 self._append(self.live_model, batch, "live")
+                if selected is not None and selected.record is None:
+                    for event in self.live_model.rows:
+                        if event.record is not None and event.inquiry is selected.inquiry:
+                            self._restore_selection(event.index)
+                            break
                 self.clear_display.setEnabled(self.live_model.rowCount() > 0)
         finally:
             self.device.acknowledge.emit(token)
+
+    @Slot(object)
+    def _source_inquiry_result(self, result) -> None:
+        if self._closing or result.busy or result.status is None or result.request is None:
+            return
+        self.live_model.add_inquiry(decode_readback(result))
+        self.clear_display.setEnabled(self.live_model.rowCount() > 0)
+        if self._dataset == "live":
+            if self._follow and not self.table.currentIndex().isValid():
+                self.table.scrollToBottom()
+            self.details.set_event(self._current_event())
+            self._update_summary()
 
     @Slot(object, int)
     def _replay_batch(self, batch, token: int) -> None:
@@ -727,17 +935,17 @@ class UsbPdWorkspace(QWidget):
         if self._closing:
             return
         if path.suffix.casefold() == ".drpd-session":
-            self.navigation.setCurrentRow(10)
+            self.show_page(PdPage.HISTORY)
             self.history.import_session(path)
             return
         self._ensure_file_worker()
         self._history_frame = frame
         if frame is None and path not in self._history_files:
             self.settings.setValue("pd/open_dir", str(path.parent))
-        self.navigation.setCurrentRow(7)
+        self.show_page(PdPage.REPLAY)
         self._load_file.emit(path)
         if frame is not None:
-            self.navigation.setCurrentRow(9)
+            self.show_page(PdPage.TIMESTRIP)
             self._clear_filters()
             self._seek_frame.emit(frame)
 
@@ -751,9 +959,13 @@ class UsbPdWorkspace(QWidget):
         self._refresh_timeline()
 
     def _refresh_timeline(self):
-        if self.navigation.currentRow() == 9 and self._timeline_action.isChecked():
+        if self.current_page == PdPage.TIMESTRIP and self._timeline_action.isChecked():
             session = (self._replay.metadata or {}).get("session_id", "") if self._dataset == "replay" else ""
-            self.timestrip.update_records(self.filter.sourceModel().rows, self._dataset, self._current_event(),
+            rows = [event for event in self.filter.sourceModel().rows if event.record is not None]
+            selected = self._current_event()
+            if selected is not None and selected.record is None:
+                selected = None
+            self.timestrip.update_records(rows, self._dataset, selected,
                                           session if isinstance(session, str) else "")
 
     def _current_event(self):

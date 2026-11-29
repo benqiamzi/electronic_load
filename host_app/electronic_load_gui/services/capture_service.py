@@ -12,7 +12,8 @@ from ..devices.drpd.device import DrpdDevice
 from .analysis_service import AnalysisService
 from .capture_file import CaptureJournal, CaptureSnapshot
 from .log_service import LogService
-from .sink_capabilities import SinkCapabilities
+from .sink_capabilities import SINK_FIRMWARE, SinkCapabilities, SinkRequest
+from .source_inquiry import InquiryRequest, SourceInquiry
 from .telemetry_service import BusRole, Protection, TelemetryService
 
 
@@ -45,6 +46,7 @@ class DeviceState:
     role: str = ""
     attach: str = ""
     role_changing: bool = False
+    inquiry_busy: bool = False
     sink_state: str = ""
     device_capture: bool | None = None
     capture: str = "idle"
@@ -62,6 +64,15 @@ class DeviceState:
     epr_observed: bool = False
     epr_pdo_count: int = 0
     metrics: CaptureMetrics = CaptureMetrics()
+
+    @property
+    def can_switch_role(self) -> bool:
+        return self.connection == "connected" and bool(self.role) and not self.role_changing and not self.inquiry_busy
+
+    @property
+    def can_inquire_source(self) -> bool:
+        return (self.connection == "connected" and self.firmware == SINK_FIRMWARE and self.role == "SINK"
+                and self.attach == "ATTACHED" and not self.role_changing and not self.inquiry_busy)
 
 
 class CaptureService(QObject):
@@ -111,6 +122,8 @@ class CaptureService(QObject):
         self.telemetry.sampled.connect(self._sample)
         self.telemetry.changed.connect(self._telemetry_status)
         self.sink_capabilities = SinkCapabilities(self._protocol, self)
+        self.source_inquiry = SourceInquiry(self._protocol, self)
+        self.source_inquiry.changed.connect(lambda result: self._publish(inquiry_busy=result.busy))
         self._timer = QTimer(self, interval=60)
         self._timer.timeout.connect(self._poll)
         self._capture.capture_received.connect(self._receive)
@@ -209,49 +222,68 @@ class CaptureService(QObject):
     @Slot(str)
     def set_bus_role(self, target: str) -> None:
         state = self._state
-        if (target not in ("OBSERVER", "SINK") or target == state.role or state.connection != "connected"
-                or state.capture != "idle" or state.device_capture is not False or state.role_changing):
+        if (target not in ("OBSERVER", "SINK") or target == state.role or not state.can_switch_role
+                or self.sink_capabilities.requesting):
             return
         self._publish(role_changing=True, error="")
         self.sink_capabilities.clear()
 
-        def failed(error):
+        def finished(error=None):
+            if self._state.connection != "connected" or not self._state.role_changing:
+                return
             self._publish(role_changing=False)
-            self._error(error)
+            if error is not None:
+                self._error(error)
+            self.refresh_status()
 
         def role_received(value):
             role = BusRole.parse(value)
+            self._publish(role=role.role, attach=role.attach, sink_state="", epr_config="",
+                          firmware_epr_count=None, last_communication=self._now())
+            self.telemetry.update_role(role)
             if role.role != target:
-                failed(f"角色读回为 {role.role}，请求为 {target}")
+                finished(f"角色读回为 {role.role}，请求为 {target}")
                 return
 
             def completed(line):
                 protection = Protection.parse(line)
-                self._publish(role_changing=False, role=role.role, attach=role.attach,
-                              sink_state="", epr_config="", firmware_epr_count=None)
                 self.telemetry.update_role(role, protection)
-                if protection.status != "ENABLED":
-                    self._error(f"{role.role} 已读回，VBUS 状态为 {protection.status}")
-                self.refresh_status()
+                finished(None if protection.status == "ENABLED" else
+                         f"{role.role} 已读回，VBUS 状态为 {protection.status}")
 
-            self._protocol.query_text("BUS:VBUS:STAT?", completed, errback=failed)
+            self._protocol.query_text("BUS:VBUS:STAT?", completed,
+                                      errback=lambda error: finished(f"{role.role} 已读回，VBUS 状态查询失败 · {error}"))
 
         def written():
-            self._protocol.query_text("BUS:CC:ROLE?", role_received, errback=failed)
+            self._protocol.query_text("BUS:CC:ROLE?", role_received, errback=finished)
 
-        self._protocol.command(f"BUS:CC:ROLE {target}", callback=written, errback=failed)
+        self._protocol.command(f"BUS:CC:ROLE {target}", callback=written, errback=finished)
 
     @Slot()
     def read_sink_capabilities(self) -> None:
-        state = self._state
-        if (state.connection == "connected" and state.role == "SINK" and not state.role_changing
-                and state.firmware == "1.0.0-beta.1"):
+        if self._can_control_sink():
             self.sink_capabilities.refresh()
+
+    @Slot(object)
+    def request_sink_pdo(self, request: SinkRequest) -> None:
+        if self._can_control_sink() and not self._state.inquiry_busy:
+            session = self._session_id if self._state.capture == "running" else ""
+            self.sink_capabilities.request(request, session)
+
+    def _can_control_sink(self) -> bool:
+        state = self._state
+        return (state.connection == "connected" and state.role == "SINK" and not state.role_changing
+                and state.firmware == SINK_FIRMWARE)
 
     @Slot()
     def query_source(self) -> None:
-        if self._state.capture == "running" and self._state.sink_state == "PE_SNK_READY":
-            self._protocol.command("SINK:INQ GET_SOURCE_CAP", errback=self._error, key="ui-source-inquiry")
+        self.send_source_inquiry(InquiryRequest("GET_SOURCE_CAP"))
+
+    @Slot(object)
+    def send_source_inquiry(self, request: InquiryRequest) -> None:
+        if self._state.can_inquire_source and not self.sink_capabilities.requesting:
+            session = self._session_id if self._state.capture == "running" else ""
+            self.source_inquiry.send(request, session)
 
     @Slot()
     def start(self) -> None:
@@ -373,6 +405,8 @@ class CaptureService(QObject):
             self._journal.append(record, "real")
         except OSError as exc:
             self._journal_failed(exc)
+        else:
+            self.sink_capabilities.observe(event)
 
     def _journal_failed(self, exc: OSError) -> None:
         self._disk_failed = True
@@ -459,6 +493,8 @@ class CaptureService(QObject):
             return
         self._disconnecting = True
         self._publish(connection="disconnecting")
+        self.sink_capabilities.clear()
+        self.source_inquiry.clear()
         if self._state.capture == "idle":
             self._transport.close()
         else:
@@ -493,6 +529,7 @@ class CaptureService(QObject):
         self._timer.stop()
         self.telemetry.disconnect()
         self.sink_capabilities.clear()
+        self.source_inquiry.clear()
         before = self._state.connection
         self._deliver()
         self.stop_stream()

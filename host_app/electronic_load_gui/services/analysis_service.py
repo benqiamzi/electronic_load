@@ -6,12 +6,13 @@ from ..protocols.usb_pd import ExtendedMessageReassembler, PDSessionContext, VDM
 from ..protocols.usb_pd.diagnostics import ParseDiagnostic, ParseStatus
 from ..protocols.usb_pd.models import CaptureResult, ExtendedAnalysis, PDMessageResult, PDSessionAnalysis
 from ..protocols.usb_pd.vdm_context import VDMAnalysis
+from .inquiry_readback import InquiryReadback
 
 
 @dataclass(frozen=True, slots=True)
 class AnalysisEvent:
     index: int
-    record: CaptureRecord | FirmwareEvent
+    record: CaptureRecord | FirmwareEvent | None
     provenance: str
     result: CaptureResult | None
     power: PDSessionAnalysis | None
@@ -22,9 +23,17 @@ class AnalysisEvent:
     epr_pdo_count: int
     session_id: str = ""
     session_index: int = 0
+    inquiry: InquiryReadback | None = None
+
+    @classmethod
+    def from_inquiry(cls, index: int, inquiry: InquiryReadback) -> "AnalysisEvent":
+        return cls(index, None, "inquiry", None, None, None, None, inquiry.diagnostics, False, 0, inquiry=inquiry)
 
     @property
     def timestamp_us(self) -> int:
+        if self.record is None:
+            result = self.inquiry.result
+            return result.received_us or result.started_us or 0
         if isinstance(self.record, FirmwareEvent):
             return self.record.timestamp_us
         return self.record.start_timestamp_us
@@ -35,6 +44,8 @@ class AnalysisEvent:
 
     @property
     def sender(self) -> str:
+        if self.record is None and (self.inquiry.payload or self.inquiry.result.status.outcome in ("NOT_SUPPORTED", "REJECTED", "WAIT")):
+            return "Source"
         header = self.message.header if self.message is not None else None
         if header is not None:
             if header.power_role is not None:
@@ -49,6 +60,8 @@ class AnalysisEvent:
 
     @property
     def event_type(self) -> str:
+        if self.record is None:
+            return "Source Inquiry"
         if isinstance(self.record, FirmwareEvent):
             return {1: "OVP", 2: "OCP", 3: "Detach", 4: "Source Found", 5: "Attach",
                     9: "Sink Error", 10: "Sync Trigger", 11: "Sink Warning"}.get(self.record.event_type, "Firmware Event")
@@ -64,11 +77,15 @@ class AnalysisEvent:
 
     @property
     def sop(self) -> str:
+        if self.record is None:
+            return "SOP" if self.sender else ""
         sop = getattr(self.result, "sop", None)
         return sop.kind.value if sop is not None else ""
 
     @property
     def message_name(self) -> str:
+        if self.record is None:
+            return self.inquiry.name
         message = self.message
         if message is not None:
             return message.message_type.name or f"{message.message_type.category.value} 0x{message.message_type.code:02X}"
@@ -141,6 +158,10 @@ class AnalysisService:
 
 
 def event_state(event: AnalysisEvent) -> str:
+    if event.record is None:
+        if event.diagnostics:
+            return "invalid"
+        return "valid" if event.sender else "unknown"
     message = event.message
     if message is None:
         return getattr(event.result, "parse_status", ParseStatus.INVALID if event.result is None else ParseStatus.VALID)

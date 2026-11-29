@@ -143,6 +143,14 @@ class DrpdProtocolClient(QObject):
             for request in self._take_requests():
                 self._report_error(request.errback, error)
 
+    def cancel_queued(self, key: str) -> None:
+        """Remove a keyed request that has yet to be written to the transport."""
+        for request in self._queue:
+            if request.key == key:
+                self._queue.remove(request)
+                self._keys.discard(key)
+                return
+
     def _schedule_next(self) -> None:
         if self._pending is None and self._queue:
             self._send_next.start()
