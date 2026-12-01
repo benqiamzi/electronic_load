@@ -1,12 +1,15 @@
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QApplication, QMessageBox, QToolBar
+from PySide6.QtWidgets import QApplication, QMessageBox, QTextBrowser, QToolBar, QToolButton
 
+from electronic_load_gui import APP_NAME, __version__
 from electronic_load_gui.domain import DeviceStatus
 from electronic_load_gui.main_window import MainWindow
 from electronic_load_gui.serial_transport import PortDescriptor
@@ -69,6 +72,34 @@ class MainWindowTests(unittest.TestCase):
 
         self.assertEqual(window.channel_mode_combo.currentData(), "B")
         self.assertIn("当前 A", window.apply_channel_mode_button.text())
+
+    def test_settings_opens_help_and_shows_running_version(self) -> None:
+        window = self.window
+        settings = next(button.menu() for button in window.findChildren(QToolButton) if button.text() == "设置")
+        actions = {action.text(): action for action in settings.actions()}
+        actions["使用帮助…"].trigger()
+        self.addCleanup(window.help_dialog.close)
+        guide = window.help_dialog.findChild(QTextBrowser).toPlainText()
+        self.assertIn("电子负载", guide)
+        self.assertIn("打开 USB PD 离线示例", guide)
+        with patch.object(QMessageBox, "about") as about:
+            actions["关于…"].trigger()
+            self.assertIn(APP_NAME, about.call_args.args[2])
+            self.assertIn(__version__, about.call_args.args[2])
+
+    def test_save_communication_log_writes_current_text_as_utf8(self) -> None:
+        window = self.window
+        self.assertFalse(window.save_log_button.isEnabled())
+        self.window.device.traffic.emit("RX", "设备状态：正常")
+        self.assertTrue(window.save_log_button.isEnabled())
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            target = Path(directory) / "通信日志.txt"
+            with patch("electronic_load_gui.main_window.QFileDialog.getSaveFileName",
+                       return_value=(str(target), "")):
+                window.save_log_button.click()
+            self.assertEqual(target.read_text(encoding="utf-8"), window.log_view.toPlainText() + "\n")
+        window.log_view.clear()
+        self.assertFalse(window.save_log_button.isEnabled())
 
     def test_input_on_waits_for_selected_channel_to_be_applied(self) -> None:
         window = self.window

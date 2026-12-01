@@ -931,7 +931,7 @@ class UsbPdWorkspace(QWidget):
         if path:
             self.open_capture(Path(path))
 
-    def open_capture(self, path: Path, *, frame: int | None = None) -> None:
+    def open_capture(self, path: Path, *, frame: int | None = None, remember_location: bool = True) -> None:
         if self._closing:
             return
         if path.suffix.casefold() == ".drpd-session":
@@ -940,7 +940,7 @@ class UsbPdWorkspace(QWidget):
             return
         self._ensure_file_worker()
         self._history_frame = frame
-        if frame is None and path not in self._history_files:
+        if remember_location and frame is None and path not in self._history_files:
             self.settings.setValue("pd/open_dir", str(path.parent))
         self.show_page(PdPage.REPLAY)
         self._load_file.emit(path)

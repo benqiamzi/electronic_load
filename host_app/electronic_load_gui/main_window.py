@@ -4,7 +4,7 @@ from datetime import datetime
 from math import ceil
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSignalBlocker, QSizeF, Qt, QTimer, Slot
+from PySide6.QtCore import QCoreApplication, QEvent, QIODevice, QObject, QSaveFile, QSignalBlocker, QSizeF, Qt, QTimer, Slot
 from PySide6.QtGui import QAction, QActionEvent, QCloseEvent, QFontDatabase, QKeySequence, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QComboBox,
@@ -31,10 +31,12 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
+from . import APP_NAME, __version__
 from .data_logger import CsvDataLogger
 from .device import ElectronicLoadDevice
 from .dialogs import DacControlDialog, ProtectionDialog
 from .domain import DacVoltages, DeviceStatus, MeasurementSnapshot
+from .help_dialog import HelpDialog
 from .services.workspace_manager import WorkspaceManager
 from .theme import PLACEHOLDER, STYLESHEET, set_tone
 from .trend_widget import TrendWidget
@@ -86,13 +88,14 @@ class MainWindow(QMainWindow):
 
     def __init__(self, *, settings=None, drpd_device_factory=None) -> None:
         super().__init__()
-        self.setWindowTitle("STM32F411 电子负载上位机")
+        self.setWindowTitle(APP_NAME)
         self.setMinimumSize(1024, 680)
         self.resize(1280, 800)
         self.device = ElectronicLoadDevice(self)
         self.logger = CsvDataLogger()
         self.dac_dialog = DacControlDialog(self)
         self.protection_dialog = ProtectionDialog(self)
+        self.help_dialog: HelpDialog | None = None
         self._input_enabled = False
         self._dac_supported = False
         self._dac_live_supported = False
@@ -234,14 +237,39 @@ class MainWindow(QMainWindow):
         follow.setCheckable(True)
         follow.setChecked(self.workspace_manager.settings.value("pd/auto_follow", True, type=bool))
         follow.toggled.connect(lambda enabled: self.pd_workspace.set_auto_follow(enabled))
+        settings_menu.addSeparator()
+        settings_menu.addAction("使用帮助…", self._show_help)
+        settings_menu.addAction("打开 USB PD 离线示例", self._open_pd_example)
+        settings_menu.addAction("关于…", self._show_about)
         toolbar.addWidget(self._menu_button("设置", settings_menu))
         return toolbar
+
+    @Slot()
+    def _show_help(self) -> None:
+        if self.help_dialog is None:
+            self.help_dialog = HelpDialog(self)
+        self.help_dialog.show()
+        self.help_dialog.raise_()
+        self.help_dialog.activateWindow()
+
+    @Slot()
+    def _open_pd_example(self) -> None:
+        path = Path(__file__).with_name("examples") / "usb-pd-negotiation.drpd"
+        if not path.is_file():
+            self._announce("安装目录中缺少 USB PD 离线示例")
+            return
+        self.workspace_manager.select(1)
+        self.pd_workspace.open_capture(path, remember_location=False)
+
+    @Slot()
+    def _show_about(self) -> None:
+        QMessageBox.about(self, "关于", f"{APP_NAME}\n软件版本 {__version__}\n\n电子负载控制与 USB PD 测试分析")
 
     @Slot(int)
     def _show_workspace(self, index: int) -> None:
         self.workspace_selector.set_current(index)
         self.workspace_stack.setCurrentIndex(index)
-        self.setWindowTitle("STM32F411 电子负载上位机" if index == 0 else "STM32F411 电子负载上位机 · USB PD 测试")
+        self.setWindowTitle(APP_NAME if index == 0 else f"{APP_NAME} · USB PD 测试")
         for action in self._load_toolbar_actions:
             action.setVisible(index == 0)
         for action in self._pd_toolbar_actions:
@@ -539,11 +567,18 @@ class MainWindow(QMainWindow):
         self.log_view.setReadOnly(True)
         self.log_view.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.log_view.document().setMaximumBlockCount(1000)
+        self.save_log_button = QPushButton("保存日志…")
+        self.save_log_button.setEnabled(False)
+        self.save_log_button.clicked.connect(self._save_communication_log)
+        self.log_view.textChanged.connect(
+            lambda: self.save_log_button.setEnabled(not self.log_view.document().isEmpty())
+        )
         clear_button = QPushButton("清空日志")
         clear_button.clicked.connect(self.log_view.clear)
         header = QHBoxLayout()
         header.addWidget(self._label("通信日志", "heading"))
         header.addStretch(1)
+        header.addWidget(self.save_log_button)
         header.addWidget(clear_button)
         layout.addLayout(header)
         layout.addWidget(self.log_view, 1)
@@ -935,6 +970,20 @@ class MainWindow(QMainWindow):
     def _append_log(self, text: str) -> None:
         timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         self.log_view.appendPlainText(f"[{timestamp}] {text}")
+
+    @Slot()
+    def _save_communication_log(self) -> None:
+        payload = (self.log_view.toPlainText() + "\n").encode("utf-8")
+        name = f"electronic_load_log_{datetime.now():%Y%m%d_%H%M%S}.txt"
+        path, _ = QFileDialog.getSaveFileName(self, "保存通信日志", name, "文本文件 (*.txt)")
+        if not path:
+            return
+        output = QSaveFile(path)
+        if (not output.open(QIODevice.OpenModeFlag.WriteOnly) or output.write(payload) != len(payload)
+                or not output.commit()):
+            self._announce(f"无法保存通信日志：{output.errorString()}")
+            return
+        self.statusBar().showMessage(f"通信日志已保存到 {path}", 6000)
 
     def _pd_closed(self) -> None:
         if self._close_deferred:

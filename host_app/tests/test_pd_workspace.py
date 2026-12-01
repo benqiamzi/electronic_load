@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QEventLoop, QObject, QSettings, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLineEdit, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLineEdit, QMessageBox, QToolButton
 
 from electronic_load_gui.devices.drpd.capture_client import CaptureClient
 from electronic_load_gui.devices.drpd.protocol_client import DrpdProtocolClient
@@ -178,6 +178,28 @@ class PdWorkspaceTests(unittest.TestCase):
             QTimer.singleShot(10, loop.quit)
             loop.exec()
         self.assertTrue(predicate(), f"Live {self.ws.device.state!r}; replay {self.ws._replay!r}")
+
+    def test_bundled_example_replays_and_exports_without_hardware(self):
+        self.settings.setValue("pd/open_dir", str(self.directory))
+        settings = next(button.menu() for button in self.window.findChildren(QToolButton) if button.text() == "设置")
+        next(action for action in settings.actions() if action.text() == "打开 USB PD 离线示例").trigger()
+        self.wait(lambda: self.ws._replay.state == "ready")
+        self.assertEqual(self.ws.current_page, PdPage.REPLAY)
+        self.assertEqual(self.ws.device.state.connection, "disconnected")
+        self.assertEqual(self.settings.value("pd/open_dir"), str(self.directory))
+        self.assertIn("构造数据", self.ws.capture_summary.text())
+
+        self.ws.play.click()
+        self.wait(lambda: self.ws._replay.state == "ended" and self.ws.replay_model.rowCount() == 5)
+        example = self.ws.replay_model.rows
+        self.assertEqual(example[1].power.rdo.selected_pdo.voltage_max_mv, 9000)
+        self.assertEqual(example[-1].crc, "invalid")
+        self.assertTrue(all(event.provenance == "synthetic" for event in example))
+
+        target = self.directory / "example.csv"
+        self.ws.export_capture("replay", "csv", target)
+        self.wait(target.is_file)
+        self.assertIn("Request", target.read_text(encoding="utf-8"))
 
     def test_switch_retains_running_capture_and_independent_port_ownership(self):
         self.assertEqual(self.window.workspace_stack.currentIndex(), 0)

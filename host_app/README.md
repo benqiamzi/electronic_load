@@ -3,6 +3,8 @@
 基于 PySide6、Qt Serial Port 和 pyqtgraph 的桌面上位机，直接兼容本仓库
 固件当前的 USB CDC ASCII 命令协议。
 
+从「设置 → 关于」查看运行中的软件名称和版本，从「设置 → 使用帮助」查看两个工作区的操作流程。
+
 ## 已实现功能
 
 - 自动枚举串口，并优先显示 `Electronic Load CDC`/`0483:5740` 设备。
@@ -75,9 +77,9 @@ electronic-load-host
 1. 用 USB 连接电子负载，点击“刷新”。
 2. 选择显示为 `Electronic Load CDC` 的串口并连接。
 3. 确认实时测量值和设备状态正常。
-4. 输入小电流值并点击“应用电流”，再打开负载。
-5. 需要保存数据时点击“开始记录 CSV”。
-6. 异常时点击“紧急关闭”；该按钮发送 `INP OFF`，不能替代物理急停。
+4. 输入总恒流，或用 `<`、`>` 选择 1 mA、10 mA、100 mA、1 A 步进，再用 `+`、`−` 调节。点击「应用电流」后再打开负载。
+5. 从「曲线工具」开始测量 CSV 记录，或在「通信日志」点击「保存日志…」将当前显示的串口收发记录保存为 UTF-8 文本。
+6. 异常时点击「紧急关闭」向设备发送 `INP OFF`。需要物理急停时使用台架的急停装置。
 
 程序连接或退出时不会自动改变电子负载输出状态，避免意外改变正在运行的测试。
 
@@ -88,6 +90,8 @@ electronic-load-host
 3. 双击报文展开详情，也可以通过“分析”菜单打开 PDO/RDO、VDM/VDO、Extended/EPR、诊断或 Timestrip。筛选和清空显示只影响表格。
 4. 用“捕获 → 保存 / 导出”保存原始 `.drpd`、CSV、解析 JSON 或 Markdown 诊断报告。采集进行时保存的是请求时已落盘的快照。
 5. 用“文件”菜单打开离线捕获或历史日志。在离线回放中可按时间顺序播放、暂停或逐帧查看。
+
+无设备时，可通过「设置 → 打开 USB PD 离线示例」练习回放。示例使用构造报文，包含源端能力、供电请求、接受、供电就绪和一条 CRC 错误记录。可查看 Request 与源端 PDO 的关联，按 CRC 筛选，并导出分析结果。
 
 “布局 → 显示筛选区”控制捕获消息筛选区的显示，输入的条件在隐藏后继续生效。进入 SINK 并完成供电协商后，从“模式 → 向源端发送查询”发送源能力、状态、制造商、电池或协议发现查询。捕获消息列表显示回读的解析结果，有匹配的实时帧时将结果附在该帧上。点选消息可查看协议字段和原始字节。独立的查询回读项属于实时显示，原始捕获文件中的帧号按实际捕获记录分配。
 
@@ -312,7 +316,7 @@ if ($m7StressExit -ne 0) { throw 'Full M7 stress test failed.' }
 
 ```powershell
 python -m pip install -e ".[dev]"
-pyinstaller --noconfirm --windowed --name ElectronicLoadHost --collect-all pyqtgraph run.py
+pyinstaller --noconfirm --windowed --name ElectronicLoadHost --collect-all pyqtgraph --collect-data electronic_load_gui run.py
 ```
 
 输出位于 `dist\ElectronicLoadHost`。首次发布前应在没有安装 Python 的电脑上测试
