@@ -49,7 +49,7 @@ class ProtectionDialog(QDialog):
         )
         for (label, unit, step), (low, high) in zip(fields, PROTECTION_RANGES):
             spin = QDoubleSpinBox()
-            spin.setDecimals(4)
+            spin.setDecimals(3)
             spin.setRange(low, high)
             spin.setSingleStep(step)
             spin.setSuffix(unit)
@@ -115,9 +115,9 @@ class ProtectionDialog(QDialog):
         self._busy = False
         self._error = ""
         for spin, value in zip(self.spins, thresholds.values()):
-            spin.setValue(value)
+            spin.setValue(round(value, 3))
             # A value equal to the current minimum may still have an empty editor.
-            spin.lineEdit().setText(spin.textFromValue(value) + spin.suffix())
+            spin.lineEdit().setText(spin.textFromValue(spin.value()) + spin.suffix())
         self._update_controls()
 
     @Slot(str)
@@ -139,7 +139,14 @@ class ProtectionDialog(QDialog):
 
     @Slot()
     def _apply(self) -> None:
-        thresholds = ProtectionThresholds(*(spin.value() for spin in self.spins))
+        if self._thresholds is None:
+            return
+        # Preserve the device's precision when an operator leaves a field as displayed.
+        values = []
+        for spin, original in zip(self.spins, self._thresholds.values()):
+            value = spin.value()
+            values.append(original if value == round(original, 3) else value)
+        thresholds = ProtectionThresholds(*values)
         self._begin_request()
         self.apply_requested.emit(thresholds)
 
@@ -234,7 +241,7 @@ class DacControlDialog(QDialog):
         self.channel_combo.addItem("DAC 2（通道 B）", 2)
         self.voltage_spin = QDoubleSpinBox()
         self.voltage_spin.setRange(0.0, 2.5)
-        self.voltage_spin.setDecimals(5)
+        self.voltage_spin.setDecimals(3)
         self.voltage_spin.setSingleStep(0.01)
         self.voltage_spin.setSuffix(" V")
         self.apply_button = QPushButton("应用到所选通道")
@@ -284,8 +291,8 @@ class DacControlDialog(QDialog):
             self.channel_1_value.setText(f"DAC 1\n{PLACEHOLDER} V")
             self.channel_2_value.setText(f"DAC 2\n{PLACEHOLDER} V")
             return
-        self.channel_1_value.setText(f"DAC 1\n{voltages.channel_1_v:.5f} V")
-        self.channel_2_value.setText(f"DAC 2\n{voltages.channel_2_v:.5f} V")
+        self.channel_1_value.setText(f"DAC 1\n{voltages.channel_1_v:.3f} V")
+        self.channel_2_value.setText(f"DAC 2\n{voltages.channel_2_v:.3f} V")
 
     def set_mode(self, mode: str) -> None:
         self._mode = mode

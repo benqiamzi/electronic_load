@@ -5,8 +5,9 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox, QToolBar
 
+from electronic_load_gui.domain import DeviceStatus
 from electronic_load_gui.main_window import MainWindow
 from electronic_load_gui.serial_transport import PortDescriptor
 from electronic_load_gui.theme import PLACEHOLDER
@@ -88,6 +89,90 @@ class MainWindowTests(unittest.TestCase):
             window.input_button.click()
             set_input.assert_called_once_with(True)
 
+    def test_current_buttons_cycle_steps_and_keep_edits_until_applied(self) -> None:
+        window = self.window
+        window._set_controls_enabled(True)
+        self.assertEqual(window.current_step_left_button.text(), "<")
+        self.assertEqual(window.current_step_right_button.text(), ">")
+        initial = DeviceStatus("DISABLED", "NONE", 0.300)
+        window.device.status_updated.emit(initial)
+
+        with patch.object(window.device, "set_current") as set_current:
+            for step, expected in (
+                ("10 mA", 0.310), ("100 mA", 0.410), ("1 A", 1.410), ("1 mA", 1.411)
+            ):
+                self.assertEqual(window.current_step_value.text(), step)
+                window.current_up_button.click()
+                self.assertEqual(window.current_setpoint.value(), expected)
+                window.device.status_updated.emit(initial)
+                self.assertEqual(window.current_setpoint.value(), expected)
+                window.current_step_left_button.click()
+
+            for step, amps in (("1 mA", 0.001), ("1 A", 1.0), ("100 mA", 0.1), ("10 mA", 0.01)):
+                window.current_step_right_button.click()
+                self.assertEqual(window.current_step_value.text(), step)
+                self.assertEqual(window.current_setpoint.singleStep(), amps)
+                self.assertEqual(window.current_setpoint.value(), 1.411)
+
+            window.current_down_button.click()
+            self.assertEqual(window.current_setpoint.value(), 1.401)
+            set_current.assert_not_called()
+            window.apply_current_button.click()
+            set_current.assert_called_once_with(1.401)
+            window.device.status_updated.emit(initial)
+            self.assertEqual(window.current_setpoint.value(), 1.401)
+            window.device.status_updated.emit(DeviceStatus("DISABLED", "NONE", 1.401))
+            window.device.status_updated.emit(initial)
+            self.assertEqual(window.current_setpoint.value(), 0.300)
+
+        window.current_setpoint.setValue(2.499)
+        window.current_up_button.click()
+        self.assertEqual(window.current_setpoint.value(), 2.500)
+        window.current_setpoint.setValue(0.001)
+        window.current_down_button.click()
+        self.assertEqual(window.current_setpoint.value(), 0.000)
+        window.show()
+        self.app.processEvents()
+        self.assertGreater(window.current_setpoint.lineEdit().width(), 40)
+
+    def test_fan_and_fault_menus_use_the_load_toolbar(self) -> None:
+        window = self.window
+        toolbar = window.findChild(QToolBar, "mainToolbar")
+        for button in (window.fan_menu_button, window.fault_menu_button):
+            self.assertIn(button, [toolbar.widgetForAction(a) for a in window._load_toolbar_actions])
+        self.assertFalse(window.clear_fault_action.isEnabled())
+        self.assertFalse(window.apply_fan_button.isEnabled())
+
+        transport = window.device.transport
+        window.connect_button.click()
+        for line in (
+            "ElectronicLoad,EL-F411,SERIAL,0.3.7",
+            "12.0000,0.0000,0.0000,36.00,37.00",
+            "FAULT,OVER_TEMPERATURE,0.0000",
+            "0.07456,0.00000",
+            "AUTO",
+            "A",
+            "30.0",
+            "0",
+        ):
+            transport.line_received.emit(line)
+
+        self.assertEqual(window.fan_duty_value.text(), "30.000 %")
+        self.assertEqual(window.dac_dialog.channel_1_value.text(), "DAC 1\n0.075 V")
+        self.assertEqual(window.fault_menu_button.text(), "有故障")
+        self.assertTrue(window.fault_menu_button.menu().isAncestorOf(window.fault_value))
+        window.clear_fault_action.trigger()
+        self.assertIn("SYST:FAULT:CLEAR", transport.writes)
+        transport.line_received.emit('0,"No error"')
+        transport.line_received.emit("DISABLED,NONE,0.0000")
+        for line in ("0", "0.07456,0.00000", "AUTO", "A", "30.0"):
+            transport.line_received.emit(line)
+        self.assertEqual(window.fault_menu_button.text(), "无故障")
+
+        window.fan_duty_spin.setValue(55.0)
+        window.apply_fan_button.click()
+        self.assertIn("FAN:DUTY 55.0", transport.writes)
+
     def test_live_dac_controls_require_new_firmware_capability(self) -> None:
         window = self.window
         window.device.transport.is_open = True
@@ -146,10 +231,11 @@ class MainWindowTests(unittest.TestCase):
         self.addCleanup(dialog.close)
         self.assertEqual(transport.writes[-1], "SYST:PROT?")
         self.assertFalse(dialog.apply_button.isEnabled())
-        defaults = "30.0000,2.7500,50.0000,80.0000,0"
+        defaults = "30.0000,2.7499,50.0000,80.0000,0"
         transport.line_received.emit(defaults)
         self.assertTrue(dialog.apply_button.isEnabled())
         self.assertFalse(dialog.spins[-1].isEnabled())
+        self.assertAlmostEqual(dialog.spins[1].value(), 2.750)
 
         window.device.input_state_updated.emit(True)
         self.assertFalse(dialog.apply_button.isEnabled())
@@ -158,8 +244,8 @@ class MainWindowTests(unittest.TestCase):
 
         dialog.spins[0].setValue(24.0)
         dialog.apply_button.click()
-        self.assertEqual(transport.writes[-1], "SYST:PROT 24.0000,2.7500,50.0000,80.0000")
-        transport.line_received.emit("24.0000,2.7500,50.0000,80.0000,0")
+        self.assertEqual(transport.writes[-1], "SYST:PROT 24.0000,2.7499,50.0000,80.0000")
+        transport.line_received.emit("24.0000,2.7499,50.0000,80.0000,0")
         self.assertEqual(dialog.spins[0].value(), 24.0)
         self.assertTrue(dialog.restore_button.isEnabled())
 
@@ -202,9 +288,12 @@ class MainWindowTests(unittest.TestCase):
 
         self.assertEqual(window.connection_label.text(), "已连接 COM7")
         self.assertEqual(window.identity_text.toPlainText(), identity)
-        self.assertEqual(window.voltage_value.text(), "12.3456")
-        self.assertEqual(window.left_temp_value.text(), "36.02 °C")
-        self.assertEqual(window.requested_value.text(), "1.2500 A")
+        self.assertEqual(window.voltage_value.text(), "12.346")
+        self.assertEqual(window.current_value.text(), "1.234")
+        self.assertEqual(window.power_value.text(), "15.241")
+        self.assertEqual(window.left_temp_value.text(), "36.020 °C")
+        self.assertEqual(window.right_temp_value.text(), "37.140 °C")
+        self.assertEqual(window.requested_value.text(), "1.250 A")
         self.assertEqual(window.fault_value.property("tone"), "error")
         self.assertTrue(window.input_button.isChecked())
         self.assertFalse(window.set_dac_1_action.isEnabled())

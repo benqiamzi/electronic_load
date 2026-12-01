@@ -4,7 +4,7 @@ from datetime import datetime
 from math import ceil
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSizeF, Qt, QTimer, Slot
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSignalBlocker, QSizeF, Qt, QTimer, Slot
 from PySide6.QtGui import QAction, QActionEvent, QCloseEvent, QFontDatabase, QKeySequence, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QComboBox,
@@ -82,6 +82,8 @@ class DeviceMenuText(QTextEdit):
 
 
 class MainWindow(QMainWindow):
+    CURRENT_STEPS = ((0.001, "1 mA"), (0.01, "10 mA"), (0.1, "100 mA"), (1.0, "1 A"))
+
     def __init__(self, *, settings=None, drpd_device_factory=None) -> None:
         super().__init__()
         self.setWindowTitle("STM32F411 电子负载上位机")
@@ -97,6 +99,8 @@ class MainWindow(QMainWindow):
         self._advanced_supported = False
         self._channel_mode_initialized = False
         self._actual_channel_mode: str | None = None
+        self._current_edit_pending = False
+        self._current_submitted_a: float | None = None
         self._connection_failed = False
         self._closing = False
         self._close_deferred = False
@@ -191,13 +195,19 @@ class MainWindow(QMainWindow):
         self.zero_dac_action = dac_menu.addAction("双路 DAC 归零…")
         self.dac_menu_button = self._menu_button("DAC 工具", dac_menu)
         toolbar.addWidget(self.dac_menu_button)
+        toolbar.addWidget(self._build_fan_menu_button())
+        toolbar.addWidget(self._build_fault_menu_button())
 
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         shared_spacer = toolbar.addWidget(spacer)
         self._toolbar_spacer = shared_spacer
         self.port_combo = QComboBox()
-        self.port_combo.setFixedWidth(242)
+        self.port_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.port_combo.setMinimumContentsLength(16)
+        self.port_combo.setMinimumWidth(146)
+        self.port_combo.setMaximumWidth(242)
+        self.port_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.port_combo.setToolTip("选择电子负载的 USB CDC 串口")
         self.refresh_button = QPushButton("刷新")
         self.connect_button = QPushButton("连接")
@@ -304,6 +314,44 @@ class MainWindow(QMainWindow):
         self.device_menu_button = self._menu_button("设备", menu)
         return self.device_menu_button
 
+    def _build_fan_menu_button(self) -> QToolButton:
+        panel = QWidget()
+        layout = QGridLayout(panel)
+        layout.setContentsMargins(12, 8, 12, 10)
+        self.fan_duty_value = self._label(PLACEHOLDER, "summary")
+        self.fan_duty_value.setAccessibleName("实际占空比")
+        self.fan_duty_spin = QDoubleSpinBox()
+        self.fan_duty_spin.setDecimals(3)
+        self.fan_duty_spin.setRange(0.0, 100.0)
+        self.fan_duty_spin.setSingleStep(5.0)
+        self.fan_duty_spin.setSuffix(" %")
+        self.fan_duty_spin.setValue(100.0)
+        self.apply_fan_button = QPushButton("应用风扇")
+        duty_label = self._label("设定占空比", "caption")
+        duty_label.setBuddy(self.fan_duty_spin)
+        layout.addWidget(self._label("实际占空比", "caption"), 0, 0)
+        layout.addWidget(self.fan_duty_value, 0, 1)
+        layout.addWidget(duty_label, 1, 0)
+        layout.addWidget(self.fan_duty_spin, 1, 1)
+        layout.addWidget(self.apply_fan_button, 2, 0, 1, 2)
+        self.fan_menu_button = self._menu_button("风扇", DeviceMenu(panel, self))
+        return self.fan_menu_button
+
+    def _build_fault_menu_button(self) -> QToolButton:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(12, 8, 12, 6)
+        layout.addWidget(self._label("故障状态", "caption"))
+        self.fault_value = self._label(PLACEHOLDER, "summary")
+        self.fault_value.setAccessibleName("故障状态")
+        layout.addWidget(self.fault_value)
+        menu = DeviceMenu(panel, self)
+        menu.addSeparator()
+        self.clear_fault_action = menu.addAction("清除故障")
+        self.fault_menu_button = self._menu_button("故障", menu)
+        self._update_fault_status(PLACEHOLDER)
+        return self.fault_menu_button
+
     @staticmethod
     def _label(text: str, role: str) -> QLabel:
         label = QLabel(text)
@@ -358,13 +406,11 @@ class MainWindow(QMainWindow):
         self.right_temp_value = self._label(PLACEHOLDER, "summary")
         self.right_temp_value.setProperty("metric", "rightTemperature")
         self.state_value = self._label(PLACEHOLDER, "summary")
-        self.fault_value = self._label(PLACEHOLDER, "summary")
         self.requested_value = self._label(PLACEHOLDER, "summary")
         entries = (
             ("左侧温度", self.left_temp_value, 0, 0),
             ("右侧温度", self.right_temp_value, 1, 0),
             ("运行状态", self.state_value, 0, 1),
-            ("故障", self.fault_value, 1, 1),
             ("总设定电流", self.requested_value, 0, 2),
         )
         for title, value, row, column in entries:
@@ -398,20 +444,36 @@ class MainWindow(QMainWindow):
             "先关闭负载并将 DAC 归零，再切换到下拉框选择的环路"
         )
         self.current_setpoint = QDoubleSpinBox()
+        self.current_setpoint.setStyleSheet(
+            "QDoubleSpinBox::up-button, QDoubleSpinBox::down-button "
+            "{ width: 0; border: none; image: none; }"
+        )
         self.current_setpoint.setRange(0.0, 2.5)
-        self.current_setpoint.setDecimals(4)
-        self.current_setpoint.setSingleStep(0.01)
+        self.current_setpoint.setDecimals(3)
         self.current_setpoint.setSuffix(" A")
         self.current_setpoint.setToolTip("总负载电流；双路模式下 A、B 各承担一半")
+        self.current_down_button = QPushButton("−")
+        self.current_up_button = QPushButton("+")
+        self.current_step_left_button = QPushButton("<")
+        self.current_step_right_button = QPushButton(">")
+        self.current_down_button.setAccessibleName("减小设定电流")
+        self.current_up_button.setAccessibleName("增大设定电流")
+        self.current_step_left_button.setAccessibleName("步进左移")
+        self.current_step_right_button.setAccessibleName("步进右移")
+        self.current_step_left_button.setToolTip("步进左移，按 1 mA → 10 mA → 100 mA → 1 A 循环")
+        self.current_step_right_button.setToolTip("步进右移，按 1 A → 100 mA → 10 mA → 1 mA 循环")
+        for button in (
+            self.current_down_button,
+            self.current_up_button,
+            self.current_step_left_button,
+            self.current_step_right_button,
+        ):
+            button.setMinimumWidth(32)
+        self.current_step_value = self._label("", "summary")
+        self.current_step_value.setAccessibleName("当前步进")
+        self.current_step_value.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._set_current_step(1)
         self.apply_current_button = QPushButton("应用电流")
-        self.fan_duty_spin = QDoubleSpinBox()
-        self.fan_duty_spin.setRange(0.0, 100.0)
-        self.fan_duty_spin.setDecimals(1)
-        self.fan_duty_spin.setSingleStep(5.0)
-        self.fan_duty_spin.setSuffix(" %")
-        self.fan_duty_spin.setValue(100.0)
-        self.apply_fan_button = QPushButton("应用风扇")
-        self.fan_duty_value = self._label(PLACEHOLDER, "muted")
         self.input_button = QPushButton("负载 OFF")
         self.input_button.setCheckable(True)
         self.input_button.setMinimumHeight(32)
@@ -419,22 +481,30 @@ class MainWindow(QMainWindow):
         self.emergency_button = QPushButton("紧急关闭")
         self.emergency_button.setMinimumHeight(32)
         self.emergency_button.setProperty("variant", "danger")
-        self.clear_fault_button = QPushButton("清除故障")
         self.reset_button = QPushButton("设备复位")
-        layout.addWidget(self.clear_fault_button, 0, 2)
         layout.addWidget(self.reset_button, 0, 3)
         layout.addWidget(self.input_button, 1, 0, 1, 2)
         layout.addWidget(self.emergency_button, 1, 2, 1, 2)
         layout.addWidget(self._label("输出环路", "caption"), 2, 0)
         layout.addWidget(self.channel_mode_combo, 2, 1, 1, 2)
         layout.addWidget(self.apply_channel_mode_button, 2, 3)
-        layout.addWidget(self._label("总恒流", "caption"), 3, 0)
-        layout.addWidget(self.current_setpoint, 3, 1, 1, 2)
+        current_label = self._label("总恒流", "caption")
+        current_label.setBuddy(self.current_setpoint)
+        layout.addWidget(current_label, 3, 0)
+        current_edit = QHBoxLayout()
+        current_edit.setSpacing(6)
+        current_edit.addWidget(self.current_down_button)
+        current_edit.addWidget(self.current_setpoint, 1)
+        current_edit.addWidget(self.current_up_button)
+        layout.addLayout(current_edit, 3, 1, 1, 2)
         layout.addWidget(self.apply_current_button, 3, 3)
-        layout.addWidget(self._label("风扇", "caption"), 4, 0)
-        layout.addWidget(self.fan_duty_spin, 4, 1)
-        layout.addWidget(self.fan_duty_value, 4, 2)
-        layout.addWidget(self.apply_fan_button, 4, 3)
+        layout.addWidget(self._label("步进", "caption"), 4, 0)
+        current_step = QHBoxLayout()
+        current_step.setSpacing(6)
+        current_step.addWidget(self.current_step_left_button)
+        current_step.addWidget(self.current_step_value, 1)
+        current_step.addWidget(self.current_step_right_button)
+        layout.addLayout(current_step, 4, 1, 1, 2)
         layout.setColumnStretch(1, 1)
         layout.setColumnMinimumWidth(3, 126)
         layout.setRowStretch(5, 1)
@@ -442,12 +512,16 @@ class MainWindow(QMainWindow):
             self.channel_mode_combo,
             self.apply_channel_mode_button,
             self.current_setpoint,
+            self.current_down_button,
+            self.current_up_button,
+            self.current_step_left_button,
+            self.current_step_right_button,
             self.apply_current_button,
             self.fan_duty_spin,
             self.apply_fan_button,
             self.input_button,
             self.emergency_button,
-            self.clear_fault_button,
+            self.clear_fault_action,
             self.reset_button,
             self.record_action,
         ]
@@ -478,16 +552,21 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.refresh_button.clicked.connect(self.refresh_ports)
         self.connect_button.clicked.connect(self._toggle_connection)
-        self.apply_current_button.clicked.connect(
-            lambda: self.device.set_current(self.current_setpoint.value())
+        self.current_down_button.clicked.connect(self.current_setpoint.stepDown)
+        self.current_up_button.clicked.connect(self.current_setpoint.stepUp)
+        self.current_step_left_button.clicked.connect(
+            lambda: self._set_current_step(self._current_step_index + 1)
         )
+        self.current_step_right_button.clicked.connect(
+            lambda: self._set_current_step(self._current_step_index - 1)
+        )
+        self.current_setpoint.valueChanged.connect(self._mark_current_edited)
+        self.apply_current_button.clicked.connect(self._apply_current)
         self.apply_channel_mode_button.clicked.connect(self._request_channel_mode_change)
-        self.apply_fan_button.clicked.connect(
-            lambda: self.device.set_fan_duty(self.fan_duty_spin.value())
-        )
+        self.apply_fan_button.clicked.connect(self._apply_fan_duty)
         self.input_button.clicked.connect(self._request_input_change)
         self.emergency_button.clicked.connect(lambda: self.device.set_input(False))
-        self.clear_fault_button.clicked.connect(self.device.clear_fault)
+        self.clear_fault_action.triggered.connect(self.device.clear_fault)
         self.reset_button.clicked.connect(self.device.reset_device)
         self.clear_plot_action.triggered.connect(self.trends.clear)
         self.record_action.triggered.connect(self._toggle_recording)
@@ -528,6 +607,7 @@ class MainWindow(QMainWindow):
         self.port_combo.clear()
         for port in self.device.available_ports():
             self.port_combo.addItem(port.display_name, port.name)
+            self.port_combo.setItemData(self.port_combo.count() - 1, port.display_name, Qt.ItemDataRole.ToolTipRole)
             if port.name == previous:
                 self.port_combo.setCurrentIndex(self.port_combo.count() - 1)
         if not self.port_combo.count():
@@ -575,6 +655,8 @@ class MainWindow(QMainWindow):
         if not connected:
             self._channel_mode_initialized = False
             self._actual_channel_mode = None
+            self._current_edit_pending = False
+            self._current_submitted_a = None
             self._dac_live_supported = False
             self.apply_channel_mode_button.setText("安全切换")
             self.identity_text.setPlainText(PLACEHOLDER)
@@ -585,12 +667,11 @@ class MainWindow(QMainWindow):
                 self.left_temp_value,
                 self.right_temp_value,
                 self.state_value,
-                self.fault_value,
                 self.requested_value,
                 self.fan_duty_value,
             ):
                 label.setText(PLACEHOLDER)
-            set_tone(self.fault_value, "muted")
+            self._update_fault_status(PLACEHOLDER)
             self._stop_recording()
             self._on_input_state(False)
         self._refresh_load_status()
@@ -696,10 +777,32 @@ class MainWindow(QMainWindow):
             self._channel_mode_initialized = True
         self.apply_channel_mode_button.setText(f"安全切换（当前 {mode}）")
 
+    def _set_current_step(self, index: int) -> None:
+        self._current_step_index = index % len(self.CURRENT_STEPS)
+        amps, label = self.CURRENT_STEPS[self._current_step_index]
+        self.current_setpoint.setSingleStep(amps)
+        self.current_step_value.setText(label)
+
+    @Slot(float)
+    def _mark_current_edited(self, _value: float) -> None:
+        self._current_edit_pending = True
+
+    @Slot()
+    def _apply_current(self) -> None:
+        self.current_setpoint.interpretText()
+        self._current_submitted_a = self.current_setpoint.value()
+        self.device.set_current(self._current_submitted_a)
+
+    @Slot()
+    def _apply_fan_duty(self) -> None:
+        self.fan_duty_spin.interpretText()
+        self.fan_menu_button.menu().close()
+        self.device.set_fan_duty(self.fan_duty_spin.value())
+
     @Slot(float)
     def _on_fan_duty(self, duty_percent: float) -> None:
-        self.fan_duty_value.setText(f"实际 {duty_percent:.1f}%")
-        if not self.fan_duty_spin.hasFocus():
+        self.fan_duty_value.setText(f"{duty_percent:.3f} %")
+        if not self.fan_menu_button.menu().isVisible():
             self.fan_duty_spin.setValue(duty_percent)
 
     @Slot(int, float)
@@ -731,11 +834,11 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_measurements(self, snapshot: MeasurementSnapshot) -> None:
-        self.voltage_value.setText(f"{snapshot.voltage_v:.4f}")
-        self.current_value.setText(f"{snapshot.current_a:.4f}")
-        self.power_value.setText(f"{snapshot.power_w:.4f}")
-        self.left_temp_value.setText(f"{snapshot.left_temperature_c:.2f} °C")
-        self.right_temp_value.setText(f"{snapshot.right_temperature_c:.2f} °C")
+        self.voltage_value.setText(f"{snapshot.voltage_v:.3f}")
+        self.current_value.setText(f"{snapshot.current_a:.3f}")
+        self.power_value.setText(f"{snapshot.power_w:.3f}")
+        self.left_temp_value.setText(f"{snapshot.left_temperature_c:.3f} °C")
+        self.right_temp_value.setText(f"{snapshot.right_temperature_c:.3f} °C")
         self.trends.add_sample(snapshot)
         try:
             self.logger.append(snapshot)
@@ -746,11 +849,26 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _on_status(self, status: DeviceStatus) -> None:
         self.state_value.setText(status.state)
-        self.fault_value.setText(status.fault)
-        self.requested_value.setText(f"{status.requested_current_a:.4f} A")
-        if not self.current_setpoint.hasFocus():
-            self.current_setpoint.setValue(status.requested_current_a)
-        set_tone(self.fault_value, "error" if status.fault.upper() != "NONE" else "muted")
+        self._update_fault_status(status.fault)
+        requested = round(status.requested_current_a, 3)
+        self.requested_value.setText(f"{requested:.3f} A")
+        if self._current_submitted_a == requested:
+            self._current_submitted_a = None
+            self._current_edit_pending = self.current_setpoint.value() != requested
+        if not self._current_edit_pending and not self.current_setpoint.hasFocus():
+            with QSignalBlocker(self.current_setpoint):
+                self.current_setpoint.setValue(requested)
+
+    def _update_fault_status(self, fault: str) -> None:
+        status_known = fault != PLACEHOLDER
+        has_fault = status_known and fault.upper() != "NONE"
+        self.fault_value.setText(fault)
+        title = "有故障" if has_fault else "无故障"
+        self.fault_menu_button.setText(title if status_known else "故障")
+        self.fault_menu_button.setToolTip(f"故障状态：{fault}")
+        tone = "error" if has_fault else "muted"
+        set_tone(self.fault_value, tone)
+        set_tone(self.fault_menu_button, tone)
 
     @Slot(bool)
     def _on_input_state(self, enabled: bool) -> None:
