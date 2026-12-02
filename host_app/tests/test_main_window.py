@@ -203,6 +203,7 @@ class MainWindowTests(unittest.TestCase):
         self.assertEqual(window.connection_label.text(), "已连接 COM7")
         self.assertEqual(window.identity_text.toPlainText(), identity)
         self.assertEqual(window.voltage_value.text(), "12.3456")
+        self.assertEqual(window.current_value.text(), "1.2232")
         self.assertEqual(window.left_temp_value.text(), "36.02 °C")
         self.assertEqual(window.requested_value.text(), "1.2500 A")
         self.assertEqual(window.fault_value.property("tone"), "error")
@@ -222,6 +223,7 @@ class MainWindowTests(unittest.TestCase):
         self.assertFalse(window.input_button.isEnabled())
         self.assertFalse(window.record_action.isEnabled())
         self.assertEqual(list(window.trends._voltage_curve.getData()[1]), [12.3456])
+        self.assertAlmostEqual(window.trends._current_curve.getData()[1][0], 1.2232176)
         self.assertIn("INP OFF", window.log_view.toPlainText())
         self.assertEqual(
             [command for command in transport.writes if command.startswith("INP ")],

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime
 from math import ceil
 from pathlib import Path
@@ -77,6 +78,9 @@ class DeviceMenuText(QTextEdit):
 
 
 class MainWindow(QMainWindow):
+    # Zero-intercept fit to ammeter readings through 5.052 A of INA226 readback.
+    CURRENT_DISPLAY_GAIN = 0.9908607342
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("STM32F411 电子负载上位机")
@@ -248,7 +252,7 @@ class MainWindow(QMainWindow):
         current_card, self.current_value = self._measurement_card("电流", "A", "current")
         power_card, self.power_value = self._measurement_card("功率", "W", "power")
         voltage_card.setToolTip("电压数据由 INA226 总线电压寄存器采集")
-        current_card.setToolTip("电流数据由 INA226 电流寄存器采集")
+        current_card.setToolTip("INA226 电流读数已按外部电流表校正")
         for card in (voltage_card, current_card, power_card):
             card.setMinimumWidth(174)
             layout.addWidget(card, 1)
@@ -631,11 +635,12 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _on_measurements(self, snapshot: MeasurementSnapshot) -> None:
         self.voltage_value.setText(f"{snapshot.voltage_v:.4f}")
-        self.current_value.setText(f"{snapshot.current_a:.4f}")
+        display_current_a = snapshot.current_a * self.CURRENT_DISPLAY_GAIN
+        self.current_value.setText(f"{display_current_a:.4f}")
         self.power_value.setText(f"{snapshot.power_w:.4f}")
         self.left_temp_value.setText(f"{snapshot.left_temperature_c:.2f} °C")
         self.right_temp_value.setText(f"{snapshot.right_temperature_c:.2f} °C")
-        self.trends.add_sample(snapshot)
+        self.trends.add_sample(replace(snapshot, current_a=display_current_a))
         try:
             self.logger.append(snapshot)
         except OSError as exc:
