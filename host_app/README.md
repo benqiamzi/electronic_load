@@ -1,116 +1,55 @@
 # STM32F411 电子负载上位机
 
-基于 PySide6、Qt Serial Port 和 pyqtgraph 的桌面上位机，直接兼容本仓库
-固件当前的 USB CDC ASCII 命令协议。
+通过 USB CDC 操作电子负载并查看实时数据。首个正式发布版为 **0.3.1**，提供适用于 Windows 10 1809 或更新版本及 Windows 11 的 x64 便携包。
 
-## 已实现功能
+## 下载并连接设备
 
-- 自动枚举串口，并优先显示 `Electronic Load CDC`/`0483:5740` 设备。
-- 使用 `*IDN?` 完成设备身份校验，避免误连普通串口。
-- 10 Hz 查询电压、电流、功率和左右散热器温度。
-- 查询运行状态、锁存故障、恒流设定值和负载输入状态。
-- 设置 0～2.5 A 总恒流值，支持 A 路、B 路或 A+B 双路输出；双路模式将总电流均分。
-  固件 0.3.6 保留线性 DAC 环路，快速电流 AWD 仅作 2.6 A 安全切除；
-  需要硬件栅极钳位（2N7002 跨 C3）才能消除使能尖峰。
-- 安全切换环路时先关闭负载、确认 OFF、将双路 DAC 归零，再切换模式；切换后保持 OFF。
-- 设置并读回风扇 0～100% PWM 占空比；带载时固件保证至少 30%。
-- 顶部工具栏使用分层下拉菜单；通过“DAC 工具”打开独立子窗口，查看两路 DAC
-  最近成功写入的设定电压；负载关闭时可单独设置 0～2.5 V，固件 0.3.6
-  及以上在带载时可直写所选环路，双路电压合计不超过 0.5 V
-  （需要固件 0.2.0 或更高版本）。
-  DAC 工具显示的设定电压随电流变化（0.2 V/A）；带载直写进入手动模式，
-  “应用电流”恢复自动控制，关闭负载则归零。
-- 「保护 → 设置保护阈值」读取并修改设备的过压、过流、过功率和过温阈值，
-  支持恢复默认值。需要固件 0.3.7 或更新版本，关闭负载后才可修改。
-  当前未安装温度传感器的板卡只显示过温阈值。阈值由 MCU 执行，断电后恢复默认。
-- 常规设置命令后读取 `SYST:ERR?`，再读回实际值。保护命令直接返回设备确认的阈值。
-- 实时电气参数和温度曲线，默认显示最近 60 秒。
-- “曲线工具”下拉菜单控制 CSV 曲线数据记录和曲线清空，并提供可滚动的原始通信日志。
-- 串口断开、命令超时、响应格式错误提示。
+1. 打开 [GitHub 首版发布页](https://github.com/benqiamzi/electronic_load/releases/tag/host-v0.3.1)，下载 `ElectronicLoadHost-0.3.1-windows-x64.zip`。
+2. 解压整个 ZIP，打开其中的 `ElectronicLoadHost.exe`。请将可执行文件和同目录的 `_internal` 文件夹一起保留。便携包自带 Python 和 Qt。
+3. 用 USB 数据线连接电子负载。在软件中点「刷新」，选择 `Electronic Load CDC` 对应的 COM 口，再点「连接」。
+4. 确认设备状态和测量值，选择输出环路，输入总恒流并应用，然后开启负载。切换环路后需重新开启负载。
+5. 在「曲线工具」中开始或停止 CSV 记录。需要关载时可点「紧急关闭」发送 `INP OFF`。
 
-上位机只负责操作和显示，过流、过压、过功率、过温等安全保护仍由 MCU
-固件负责，不能用上位机逻辑替代硬件和固件保护。
+如果找不到串口，先在 Windows 设备管理器检查 USB 串口是否出现，并确认数据线支持传输。如果串口打不开，请断开占用同一 COM 口的程序。设备连接后会用 `*IDN?` 验证身份。
 
-实时电压、电流和功率来自 INA226；快速模拟电流通道仅用于固件保护。DAC8552
-没有输出回读 ADC，因此工具栏中的两路 DAC 电压是固件跟踪的写入设定值，不是
-物理电压实测值。固件 0.3.6 在带载时限制所选通道与合计电压，保留过流保护。
+## 功能和固件兼容性
 
-## 环境
+- 每秒约 10 次更新电压、电流、功率和双路温度，实时趋势图显示最近 60 秒。
+- 支持 A 路、B 路及 A+B 双路。此版本允许设定 0～2.5 A 总恒流，双路模式下均分。
+- 实时电流卡片和趋势图按参考电流表校正。CSV 保存 INA226 原始数据，便于复测。
+- 可查看故障和固件状态。支持相应固件提供的风扇 PWM、DAC 调试和保护参数设置。
 
-- Python 3.11 或更新版本
-- Windows 10/11；Qt Serial Port 同时支持 Linux 和 macOS
-- 电子负载通过 USB CDC 连接电脑
+建议搭配本仓库 **0.3.7 或更新固件**。部分功能需设备协议支持，实际保护由电子负载固件执行。各功能对应的固件版本和查询命令见 [通信协议](docs/PROTOCOL.md)。
 
-## 安装与运行
+## 从源码运行
 
-在本目录执行：
+在仓库的 `host_app` 目录中执行。需要 64 位 Python 3.11 或更新版本。
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -e .
-python run.py
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe run.py
 ```
 
-也可以在安装后执行：
+安装后也可运行 `.\.venv\Scripts\electronic-load-host.exe`。仓库根目录提供 VS Code 的上位机启动和单元测试配置。
+
+## 目录和开发命令
+
+| 路径 | 用途 |
+| --- | --- |
+| `electronic_load_gui/` | 界面、串口、协议解析及 CSV 记录 |
+| `tests/` | 自动化测试，使用模拟串口 |
+| `scripts/` | Windows 便携包构建和第三方许可收集 |
+| `docs/` | 通信协议、发行说明和第三方许可 |
 
 ```powershell
-electronic-load-host
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]" -c scripts/windows-release-constraints.txt
+$env:QT_QPA_PLATFORM = "offscreen"
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+Remove-Item Env:QT_QPA_PLATFORM
+.\scripts\build-windows.ps1 -Python .\.venv\Scripts\python.exe
 ```
 
-## 在 VS Code 中运行
+打包脚本会启动解包前的程序，确认主窗口能加载并退出，然后在 `dist/` 生成便携 ZIP 和 SHA-256 校验文件。可用 `Get-FileHash <ZIP 文件路径> -Algorithm SHA256` 对照发布页的校验文件。
 
-1. 使用 VS Code 打开仓库根目录。
-2. 根据工作区提示安装推荐的 Python 和 Python Debugger 扩展。
-3. 打开“运行和调试”，选择 `PySide6: 运行电子负载上位机`。
-4. 按 `F5`。首次运行会自动创建 `host_app/.venv` 并安装依赖，后续直接启动。
-
-也可以从“终端 → 运行任务”执行 `PySide6: 运行上位机` 或
-`PySide6: 运行单元测试`。工作区默认解释器已配置为
-`host_app/.venv/Scripts/python.exe`。
-
-## 使用流程
-
-1. 用 USB 连接电子负载，点击“刷新”。
-2. 选择显示为 `Electronic Load CDC` 的串口并连接。
-3. 确认实时测量值和设备状态正常。
-4. 输入小电流值并点击“应用电流”，再打开负载。
-5. 需要保存数据时点击“开始记录 CSV”。
-6. 异常时点击“紧急关闭”；该按钮发送 `INP OFF`，不能替代物理急停。
-
-程序连接或退出时不会自动改变电子负载输出状态，避免意外改变正在运行的测试。
-
-## 测试
-
-协议解析和 CSV 记录测试不需要连接硬件：
-
-```powershell
-python -m unittest discover -s tests -v
-```
-
-## 打包 Windows 程序
-
-```powershell
-python -m pip install -e ".[dev]"
-pyinstaller --noconfirm --windowed --name ElectronicLoadHost --collect-all pyqtgraph run.py
-```
-
-输出位于 `dist\ElectronicLoadHost`。首次发布前应在没有安装 Python 的电脑上测试
-串口枚举、连接、曲线和 CSV 保存功能。
-
-## 当前通信调度
-
-- `MEAS:ALL?`：每 100 ms，返回五个逗号分隔数值。
-- `STAT?`：每 500 ms，返回状态、故障和设定电流。
-- `INP?`：跟随状态查询，用于同步负载开关按钮。
-- `SOUR:CHAN?`：固件 0.3.0 及以上每 500 ms 返回 A、B 或 BOTH。
-- `FAN:DUTY?`：固件 0.3.0 及以上每 500 ms 返回风扇实际设定占空比。
-- `DIAG:DAC:VOLT?`：固件 0.2.0 及以上每 500 ms 返回两路 DAC 设定电压。
-- `DIAG:DAC:VOLT <channel>,<V>`：负载关闭时设置 0～2.5 V；带载时总和上限 0.5 V。
-- `DIAG:DAC:MODE?`：读取自动或手动 DAC 控制状态（固件 0.3.6 及以上）。
-- 所有请求严格串行处理，默认响应超时为 700 ms。
-
-由于当前固件的设置命令成功时没有响应，上位机使用“发送设置 → 查询错误队列 →
-读回设置”的方式确认操作结果。如果将来固件统一返回 `OK`/`ERR`，可以进一步简化
-协议层。
+应用源代码采用 Apache License 2.0，便携包附有 `LICENSE`。依赖的许可文件和版本信息见 [第三方组件说明](docs/THIRD_PARTY.md)。

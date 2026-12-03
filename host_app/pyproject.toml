@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "electronic-load-host"
-version = "0.3.1"
+dynamic = ["version"]
 description = "Desktop controller for the STM32F411 electronic load"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,3 +24,6 @@ electronic-load-host = "electronic_load_gui.app:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["electronic_load_gui*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "electronic_load_gui.__version__"}
