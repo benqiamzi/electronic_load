@@ -25,8 +25,7 @@ public:
     /**
      * @brief Reports a fast-current limit event from the ADC watchdog ISR.
      *
-     * The ISR has already cut TC_EN; the control loop re-arms it after the
-     * fixed off-time, producing cycle-by-cycle current limiting.
+     * The ISR has disconnected the drivers and reset both feedback loops.
      */
     void notifyCurrentLimitFromIsr();
     float currentLimitA() const;
@@ -38,6 +37,7 @@ public:
     ControlResult channelMode(LoadChannelMode mode);
     LoadChannelMode channelMode() const;
     ControlResult fanDuty(float dutyPercent);
+    ControlResult automaticFanDuty();
     float fanDuty() const;
     ControlResult input(bool enabled, uint32_t nowMs);
     bool input() const;
@@ -68,11 +68,15 @@ public:
 private:
     bool measurementFresh(uint32_t nowMs) const;
     bool conditionsSafeForEnable(float requestedCurrent, uint32_t nowMs) const;
+    bool fanNeedsFullSpeed() const;
+    bool applyFanDuty();
     void trip(LoadFault fault);
     void latchOverCurrent(OverCurrentSource source);
-    void disable();
+    bool disable(uint32_t nowMs);
 
-    static constexpr float MaximumCurrentA = 2.5f;
+    static constexpr float MaximumSingleChannelCurrentA = 2.5f;
+    static constexpr float MaximumDualChannelCurrentA = 6.0f;
+    static constexpr bool DualChannelCurrentCorrectionEnabled = true;
     // INA240 fast-current monitoring is populated and participates in safety.
     static constexpr bool FastCurrentProtectionEnabled = true;
     // Temporary board configuration: the temperature mux and thermistors are
@@ -81,14 +85,14 @@ private:
     static constexpr float TemperatureRecoveryC = 70.0f;
     static constexpr float RampAmpsPerMillisecond = 0.001f;
     static constexpr uint32_t MeasurementTimeoutMs = 100;
+    static constexpr uint32_t FanCooldownMs = 10000;
+    static constexpr float MinimumAutomaticFanDutyPercent = 10.0f;
+    static constexpr float FullSpeedFanPowerW = 30.0f;
 
-    // Fast-current analog watchdog used as a last-resort safety cut.  With the
-    // hardware gate clamp fitted, the linear DAC loop handles normal
-    // regulation; the watchdog only fires on a genuine over-current transient.
-    static constexpr uint32_t CurrentLimitOffTimeUs = 5;
-    static constexpr float CurrentLimitMaxA = 2.6f;
+    // Allow the DAC and the reset network to settle before connecting the drivers.
+    static constexpr uint32_t OutputSettleTimeUs = 1000;
     static constexpr float MaximumLiveDacVoltageSum =
-        MaximumCurrentA * Math::DacVoltsPerChannelAmp;
+        MaximumSingleChannelCurrentA * Math::DacVoltsPerChannelAmp;
 
     PHY::LoadOutput &_output;
     Measurements _measurements;
@@ -97,6 +101,12 @@ private:
     LoadFault _fault = LoadFault::None;
     float _requestedCurrentA = 0.0f;
     float _appliedCurrentA = 0.0f;
+    float _manualFanDutyPercent = MinimumAutomaticFanDutyPercent;
+    float _idleFanDutyPercent = 0.0f;
+    float _fanCooldownDutyPercent = 0.0f;
+    uint32_t _fanCooldownStartedMs = 0;
+    bool _automaticFan = true;
+    bool _fanCooldownActive = false;
     bool _dacManualMode = false;
     LoadChannelMode _channelMode = LoadChannelMode::A;
     uint32_t _lastControlMs = 0;
@@ -107,10 +117,9 @@ private:
     bool _hardwareReady = false;
 
     volatile bool _currentLimitPending = false;
-    bool _currentLimitActive = false;
-    uint32_t _limitStartCycles = 0;
-    uint32_t _limitOffCycles = 0;
-    float _currentLimitA = 0.0f;
+    bool _outputWaiting = false;
+    uint32_t _outputResetCycles = 0;
+    uint32_t _outputSettleCycles = 0;
     uint32_t _limitEventCount = 0;
 };
 

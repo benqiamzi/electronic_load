@@ -17,18 +17,19 @@ Application::Application() :
     _output(_dac, htim2, htim3),
     _ina226(hi2c1),
     _analogMonitor(hadc1),
+    _beeper(htim1),
     _controller(_output),
-    _commandInterpreter(_controller, _ina226, _transport) {
+    _commandInterpreter(_controller, _ina226, _transport, _beeper) {
 }
 
 void Application::init() {
     const uint32_t nowMs = HAL_GetTick();
-    PHY::LoadOutput::emergencyDisableFromIsr();
     const bool outputReady = _output.init();
     const bool monitorReady = _ina226.init();
-    _analogMonitor.init(nowMs);
-    _lastIna226Ms = nowMs - Ina226PeriodMs;
-    _controller.init(outputReady && monitorReady, nowMs);
+    const bool analogReady = _analogMonitor.init(nowMs);
+    _nextIna226ReadMs = HAL_GetTick() + Ina226StartupDelayMs;
+    _controller.init(outputReady && monitorReady && analogReady, nowMs);
+    _beeper.init(BeeperEnabled);
     _initialized = true;
     if (HAL_GPIO_ReadPin(INA226_INT_GPIO_Port, INA226_INT_Pin) == GPIO_PIN_RESET) {
         _controller.notifyOverCurrentFromIsr();
@@ -45,10 +46,11 @@ void Application::runOnce() {
     _analogMonitor.run(nowMs);
     acquireMeasurements(nowMs);
     _controller.run(nowMs);
-    _analogMonitor.setCurrentLimit(_controller.currentLimitA());
     _commandInterpreter.run(nowMs);
+    _analogMonitor.setCurrentLimit(_controller.currentLimitA());
     _transport.run();
     updateStatusLed(nowMs);
+    _beeper.run(HAL_GetTick(), _controller.state() == Logic::LoadState::Fault);
 }
 
 void Application::usbReceivedFromIsr(const uint8_t *data, size_t length) {
@@ -78,10 +80,10 @@ void Application::currentLimitFromIsr() {
 }
 
 void Application::acquireMeasurements(uint32_t nowMs) {
-    if (static_cast<uint32_t>(nowMs - _lastIna226Ms) < Ina226PeriodMs) {
+    if (static_cast<int32_t>(nowMs - _nextIna226ReadMs) < 0) {
         return;
     }
-    _lastIna226Ms = nowMs;
+    _nextIna226ReadMs = nowMs + Ina226PeriodMs;
     _ina226Valid = _ina226.read(_ina226Readings);
 
     const PHY::AnalogReadings &analog = _analogMonitor.readings();
@@ -142,6 +144,10 @@ extern "C" void electronicLoadRunOnce(void) {
     ElectronicLoad::App::Internal::applicationInstance.runOnce();
 }
 
+extern "C" void electronicLoadEmergencyDisable(void) {
+    ElectronicLoad::PHY::LoadOutput::emergencyDisableFromIsr();
+}
+
 extern "C" void electronicLoadUsbReceived(const uint8_t *data, uint32_t length) {
     ElectronicLoad::App::Internal::applicationInstance.usbReceivedFromIsr(data, length);
 }
@@ -167,5 +173,6 @@ extern "C" void HAL_GPIO_EXTI_Callback(uint16_t gpioPin) {
 extern "C" void HAL_ADC_LevelOutOfWindowCallback(ADC_HandleTypeDef *adcHandle) {
     if (adcHandle == &hadc1) {
         electronicLoadCurrentLimit();
+        __HAL_ADC_DISABLE_IT(adcHandle, ADC_IT_AWD);
     }
 }

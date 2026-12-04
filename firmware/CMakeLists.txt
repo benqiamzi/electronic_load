@@ -50,6 +50,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     lib/app/app.cpp
     lib/logic/load_controller.cpp
     lib/phy/analog_monitor.cpp
+    lib/phy/beeper.cpp
     lib/phy/dac8552.cpp
     lib/phy/ina226.cpp
     lib/phy/load_output.cpp

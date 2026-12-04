@@ -14,9 +14,8 @@
 namespace ElectronicLoad::Logic::Math {
 
 constexpr float DacReferenceVoltage = 2.5f;
-// One populated power channel uses a 5 mOhm shunt and approximately 40 V/V
-// feedback gain, giving about 0.2 V at the DAC setpoint per output ampere.
-constexpr float DacVoltsPerChannelAmp = 0.2f;
+// Each power channel uses a 5 mOhm shunt and 75 V/V feedback gain.
+constexpr float DacVoltsPerChannelAmp = 0.375f;
 constexpr float FastCurrentVoltsPerAmp = 0.25f;
 constexpr float AdcReferenceVoltage = 3.3f;
 constexpr float AdcFullScale = 4095.0f;
@@ -49,6 +48,20 @@ inline ChannelCurrents splitCurrent(float totalCurrentA, LoadChannelMode mode) {
             return {current * 0.5f, current * 0.5f};
     }
     return {0.0f, 0.0f};
+}
+
+inline float correctedDualChannelCurrentA(float targetCurrentA) {
+    // Invert the zero-anchored fit of the 27-point dual-channel ammeter sweep.
+    constexpr float originalBreakpointA = 3.2f;
+    constexpr float lowerSlope = 1.09835258f;
+    constexpr float upperSlope = 1.09282544f;
+    constexpr float measuredBreakpointA = originalBreakpointA * lowerSlope;
+
+    const float currentA = std::max(targetCurrentA, 0.0f);
+    if (currentA <= measuredBreakpointA) {
+        return currentA / lowerSlope;
+    }
+    return originalBreakpointA + (currentA - measuredBreakpointA) / upperSlope;
 }
 
 inline uint16_t dacVoltageToCode(float voltage) {

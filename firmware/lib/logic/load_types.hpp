@@ -54,10 +54,12 @@ struct Measurements {
     bool temperatureValid = false;
 };
 
+inline constexpr float DefaultCurrentProtectionA = 6.5f;
+
 struct ProtectionThresholds {
-    float voltageV = 30.0f;
-    float currentA = 2.75f;
-    float powerW = 50.0f;
+    float voltageV = 36.0f;
+    float currentA = DefaultCurrentProtectionA;
+    float powerW = 110.0f;
     float temperatureC = 80.0f;
 };
 

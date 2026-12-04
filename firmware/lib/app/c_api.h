@@ -17,6 +17,9 @@ void electronicLoadInit(void);
 /** Runs one non-blocking iteration of the application superloop. */
 void electronicLoadRunOnce(void);
 
+/** Immediately disconnects the power stage and resets the feedback loops. */
+void electronicLoadEmergencyDisable(void);
+
 /**
  * Copies bytes received by USB CDC into the application receive queue.
  *
