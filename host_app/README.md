@@ -1,4 +1,4 @@
-# STM32F411 电子负载上位机
+# 电子负载与USB-PD综合测试平台
 
 基于 PySide6、Qt Serial Port 和 pyqtgraph 的桌面上位机，直接兼容本仓库
 固件当前的 USB CDC ASCII 命令协议。

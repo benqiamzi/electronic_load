@@ -15,7 +15,9 @@ def main() -> int:
     font = app.font()
     font.setPixelSize(13)
     app.setFont(font)
-    app.setApplicationName(APP_NAME)
+    # Qt uses this identifier in the application-data path for existing history.
+    app.setApplicationName("STM32F411 电子负载上位机")
+    app.setApplicationDisplayName(APP_NAME)
     app.setApplicationVersion(__version__)
     app.setOrganizationName("ElectronicLoad")
     pg.setConfigOptions(antialias=True)
