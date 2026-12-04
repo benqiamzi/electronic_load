@@ -9,9 +9,10 @@ try {
         throw "The release requires Windows x64 Python and a numeric app version."
     }
 
+    $exampleSource = Join-Path $hostRoot "electronic_load_gui/examples"
     & $Python -m PyInstaller --noconfirm --clean --windowed --onedir --name ElectronicLoadHost `
         --specpath build --workpath build/pyinstaller --distpath dist `
-        --add-data "electronic_load_gui/examples:electronic_load_gui/examples" run.py
+        --add-data "${exampleSource}:electronic_load_gui/examples" run.py
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
 
     $bundle = (Resolve-Path "dist/ElectronicLoadHost").Path
