@@ -1,0 +1,46 @@
+name: Windows host release
+
+on:
+  push:
+    tags:
+      - "host-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: host_app
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: x64
+      - name: Verify version and install build dependencies
+        run: |
+          $version = python -c "from electronic_load_gui import __version__; print(__version__)"
+          if ($env:GITHUB_REF_NAME -ne "host-v$version") {
+              throw "Tag does not match the application version $version."
+          }
+          python -m pip install ".[dev]" -c scripts/windows-release-constraints.txt
+      - name: Run tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+      - name: Build and smoke-test the Windows ZIP
+        run: ./scripts/build-windows.ps1
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring("host-v".Length)
+          $archive = "dist/ElectronicLoadHost-$version-windows-x64.zip"
+          gh release create $env:GITHUB_REF_NAME $archive "$archive.sha256" --verify-tag --title "电子负载与USB-PD综合测试平台 $version" --notes-file docs/RELEASE_NOTES.md --latest

@@ -58,7 +58,7 @@ QLabel[metric="leftTemperature"] {{ color: {LEFT_TEMPERATURE}; }}
 QLabel[metric="rightTemperature"] {{ color: {RIGHT_TEMPERATURE}; }}
 QLabel[tone="muted"] {{ color: #53667e; }}
 QLabel[tone="success"] {{ color: #107252; }}
-QLabel[tone="warning"] {{ color: #8e4b14; }}
+QLabel[tone="warning"], QToolButton[tone="warning"] {{ color: #8e4b14; }}
 QLabel[tone="error"], QToolButton[tone="error"] {{ color: #a32937; }}
 QTextEdit[role="menuText"] {{
     background: #ffffff;

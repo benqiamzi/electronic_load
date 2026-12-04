@@ -185,6 +185,7 @@ class MainWindowTests(unittest.TestCase):
             "A",
             "30.0",
             "0",
+            "0.000,1000,0",
         ):
             transport.line_received.emit(line)
 
@@ -196,13 +197,74 @@ class MainWindowTests(unittest.TestCase):
         self.assertIn("SYST:FAULT:CLEAR", transport.writes)
         transport.line_received.emit('0,"No error"')
         transport.line_received.emit("DISABLED,NONE,0.0000")
-        for line in ("0", "0.07456,0.00000", "AUTO", "A", "30.0"):
+        for line in ("0", "0.07456,0.00000", "AUTO", "A", "30.0", "0.000,1000,0"):
             transport.line_received.emit(line)
         self.assertEqual(window.fault_menu_button.text(), "无故障")
 
         window.fan_duty_spin.setValue(55.0)
         window.apply_fan_button.click()
         self.assertIn("FAN:DUTY 55.0", transport.writes)
+
+    def test_quick_current_limit_events_are_visible_without_a_latched_fault(self) -> None:
+        window = self.window
+        transport = window.device.transport
+        window.connect_button.click()
+        for line in (
+            "ElectronicLoad,EL-F411,SERIAL,0.3.7",
+            "9.9975,0.0000,0.0000,36.00,37.00",
+            "DISABLED,NONE,2.5000",
+            "0.00000,0.00000",
+            "AUTO",
+            "BOTH",
+            "50.0",
+            "0",
+        ):
+            transport.line_received.emit(line)
+        self.assertEqual(transport.writes[-1], "DIAG:LIM?")
+        transport.line_received.emit("0.000,1000,5495")
+        self.assertEqual(window.fault_menu_button.text(), "限流记录")
+        self.assertEqual(window.fault_value.text(), "NONE")
+        self.assertIn("上次启用累计 5495 次", window.current_limit_value.text())
+
+        window.device._poll_status()
+        for line in ("ENABLED,NONE,2.5000", "1", "0.46875,0.46875", "AUTO", "BOTH", "50.0"):
+            transport.line_received.emit(line)
+        self.assertEqual(transport.writes[-1], "DIAG:LIM?")
+        transport.line_received.emit("2.600,1000,6")
+        self.assertIn("2.600 A · 累计 6 次", window.current_limit_value.text())
+        self.assertIn("至少关断 1 ms", window.current_limit_value.text())
+
+        window.device.disconnect_device()
+        self.assertEqual(window.fault_menu_button.text(), "故障")
+        self.assertTrue(window.current_limit_value.isHidden())
+
+    def test_new_firmware_exposes_6a_only_in_verified_dual_mode_and_110w(self) -> None:
+        window = self.window
+        transport = window.device.transport
+        window.connect_button.click()
+        transport.line_received.emit("ElectronicLoad,EL-F411,SERIAL,0.3.8")
+        self.assertEqual(window.current_setpoint.maximum(), 2.5)
+        self.assertEqual(window.protection_dialog.spins[1].maximum(), 6.5)
+        self.assertEqual(window.protection_dialog.spins[2].maximum(), 110.0)
+
+        for line in (
+            "12.0000,0.0000,0.0000,36.00,37.00", "DISABLED,NONE,2.5000",
+            "0.00000,0.00000", "AUTO", "BOTH", "50.0", "0", "0.000,1000,0",
+        ):
+            transport.line_received.emit(line)
+        self.assertEqual(window.current_setpoint.maximum(), 6.0)
+        window.protection_action.trigger()
+        self.addCleanup(window.protection_dialog.close)
+        self.assertEqual(transport.writes[-1], "SYST:PROT?")
+        transport.line_received.emit("36.0000,6.5000,110.0000,80.0000,0")
+        self.assertEqual(window.protection_dialog.spins[2].value(), 110.0)
+
+        window.current_setpoint.setValue(6.0)
+        window.apply_current_button.click()
+        self.assertIn("SOUR:CURR 6.0000", transport.writes)
+        window.device._accept_channel_mode("A")
+        self.assertEqual(window.current_setpoint.maximum(), 2.5)
+        self.assertEqual(window.current_setpoint.value(), 2.5)
 
     def test_live_dac_controls_require_new_firmware_capability(self) -> None:
         window = self.window
@@ -254,6 +316,7 @@ class MainWindowTests(unittest.TestCase):
             "A",
             "30.0",
             "0",
+            "0.000,1000,0",
         ):
             transport.line_received.emit(line)
 
@@ -283,8 +346,9 @@ class MainWindowTests(unittest.TestCase):
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
             dialog.restore_button.click()
         self.assertEqual(transport.writes[-1], "SYST:PROT:DEF")
-        transport.line_received.emit(defaults)
-        self.assertEqual(dialog.spins[0].value(), 30.0)
+        transport.line_received.emit("36.0000,5.5000,50.0000,80.0000,0")
+        self.assertEqual(dialog.spins[0].value(), 36.0)
+        self.assertEqual(dialog.spins[1].value(), 5.5)
 
         dialog.spins[1].setValue(2.0)
         dialog.apply_button.click()
@@ -303,6 +367,7 @@ class MainWindowTests(unittest.TestCase):
         self.assertFalse(window.protection_dialog.read_button.isEnabled())
         self.assertIn("0.3.7", window.protection_dialog.status_label.text())
         self.assertNotIn("SYST:PROT?", transport.writes)
+        self.assertNotIn("DIAG:LIM?", transport.writes)
 
     def test_disconnect_clears_live_readings_without_discarding_history(self) -> None:
         window = self.window

@@ -7,7 +7,12 @@ from typing import Callable
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
 from .domain import (
+    DUAL_CHANNEL_CURRENT_MAX_A,
+    LEGACY_PROTECTION_RANGES,
+    PROTECTION_RANGES,
+    SINGLE_CHANNEL_CURRENT_MAX_A,
     DeviceStatus,
+    ProtectionRanges,
     MeasurementSnapshot,
     ProtectionThresholds,
     ResponseError,
@@ -18,6 +23,7 @@ from .domain import (
     format_protection_command,
     parse_channel_mode,
     parse_current,
+    parse_current_limit,
     parse_device_error,
     parse_dac_voltages,
     parse_identity,
@@ -45,6 +51,7 @@ class ElectronicLoadDevice(QObject):
     fan_duty_updated = Signal(float)
     advanced_control_capability_changed = Signal(bool)
     protection_thresholds_updated = Signal(object)
+    current_limit_updated = Signal(object)
     protection_error = Signal(str)
     error_occurred = Signal(str)
     traffic = Signal(str, str)
@@ -58,6 +65,8 @@ class ElectronicLoadDevice(QObject):
         self._live_dac_supported = False
         self._advanced_control_supported = False
         self._protection_supported = False
+        self._extended_limits_supported = False
+        self._channel_mode = None
         self._measurement_timer = QTimer(self)
         self._measurement_timer.setInterval(100)
         self._measurement_timer.timeout.connect(self._poll_measurements)
@@ -85,6 +94,16 @@ class ElectronicLoadDevice(QObject):
     def protection_supported(self) -> bool:
         return self.is_connected and self._protection_supported
 
+    @property
+    def maximum_current_a(self) -> float:
+        if self._extended_limits_supported and self._channel_mode == "BOTH":
+            return DUAL_CHANNEL_CURRENT_MAX_A
+        return SINGLE_CHANNEL_CURRENT_MAX_A
+
+    @property
+    def protection_ranges(self) -> ProtectionRanges:
+        return PROTECTION_RANGES if self._extended_limits_supported else LEGACY_PROTECTION_RANGES
+
     def connect_to(self, port_name: str) -> None:
         self.disconnect_device()
         self.connection_changed.emit(False, f"正在连接 {port_name}…")
@@ -97,6 +116,8 @@ class ElectronicLoadDevice(QObject):
         self._live_dac_supported = False
         self._advanced_control_supported = False
         self._protection_supported = False
+        self._extended_limits_supported = False
+        self._channel_mode = None
         self.dac_capability_changed.emit(False)
         self.live_dac_capability_changed.emit(False)
         self.advanced_control_capability_changed.emit(False)
@@ -127,7 +148,8 @@ class ElectronicLoadDevice(QObject):
         self._dac_voltage_supported = self._supports_dac_voltage(identity)
         self._live_dac_supported = self._supports_live_dac(identity)
         self._advanced_control_supported = self._supports_advanced_controls(identity)
-        self._protection_supported = self._supports_protection(identity)
+        self._protection_supported = self._firmware_at_least(identity, (0, 3, 7))
+        self._extended_limits_supported = self._firmware_at_least(identity, (0, 3, 8))
         self.identity_changed.emit(identity)
         self.dac_capability_changed.emit(self._dac_voltage_supported)
         self.live_dac_capability_changed.emit(self._live_dac_supported)
@@ -165,12 +187,12 @@ class ElectronicLoadDevice(QObject):
         return version >= (0, 3, 6)
 
     @staticmethod
-    def _supports_protection(identity: str) -> bool:
+    def _firmware_at_least(identity: str, minimum: tuple[int, int, int]) -> bool:
         try:
             version = tuple(int(part) for part in identity.split(",")[3].split("."))
         except (IndexError, ValueError):
             return False
-        return version >= (0, 3, 7)
+        return version >= minimum
 
     def _identity_failed(self, message: str) -> None:
         self.error_occurred.emit(f"设备识别失败: {message}")
@@ -184,6 +206,8 @@ class ElectronicLoadDevice(QObject):
         self._live_dac_supported = False
         self._advanced_control_supported = False
         self._protection_supported = False
+        self._extended_limits_supported = False
+        self._channel_mode = None
         self.dac_capability_changed.emit(False)
         self.live_dac_capability_changed.emit(False)
         self.advanced_control_capability_changed.emit(False)
@@ -219,6 +243,13 @@ class ElectronicLoadDevice(QObject):
         self.protocol.query("INP?", self._accept_input_state, key="poll-input")
         self._poll_dac_voltages()
         self._poll_advanced_controls()
+        if self.protection_supported:
+            self.protocol.query(
+                "DIAG:LIM?",
+                lambda response: self.current_limit_updated.emit(parse_current_limit(response)),
+                errback=lambda _: self.current_limit_updated.emit(None),
+                key="poll-current-limit",
+            )
 
     def _accept_input_state(self, line: str) -> None:
         self.input_state_updated.emit(parse_switch_state(line))
@@ -251,7 +282,7 @@ class ElectronicLoadDevice(QObject):
             return
         self.protocol.query(
             "SOUR:CHAN?",
-            lambda line: self.channel_mode_updated.emit(parse_channel_mode(line)),
+            self._accept_channel_mode,
             key="poll-channel-mode",
         )
         self.protocol.query(
@@ -260,11 +291,17 @@ class ElectronicLoadDevice(QObject):
             key="poll-fan-duty",
         )
 
+    def _accept_channel_mode(self, line: str) -> str:
+        mode = parse_channel_mode(line)
+        self._channel_mode = mode
+        self.channel_mode_updated.emit(mode)
+        return mode
+
     def set_current(self, amps: float) -> None:
         if not self._require_connection():
             return
         try:
-            command = format_current_command(amps)
+            command = format_current_command(amps, maximum_a=self.maximum_current_a)
         except ValueError as exc:
             self.error_occurred.emit(str(exc))
             return
@@ -337,8 +374,7 @@ class ElectronicLoadDevice(QObject):
         )
 
     def _verify_channel_mode(self, line: str, requested: str) -> None:
-        actual = parse_channel_mode(line)
-        self.channel_mode_updated.emit(actual)
+        actual = self._accept_channel_mode(line)
         if actual != requested.strip().upper():
             self.error_occurred.emit(f"输出通道模式读回不一致：请求 {requested}，实际 {actual}")
         self._poll_status()
@@ -376,7 +412,7 @@ class ElectronicLoadDevice(QObject):
 
     def set_protection_thresholds(self, thresholds: ProtectionThresholds) -> None:
         try:
-            command = format_protection_command(thresholds)
+            command = format_protection_command(thresholds, ranges=self.protection_ranges)
         except ValueError as exc:
             self.protection_error.emit(str(exc))
             return

@@ -11,7 +11,7 @@
 - 使用 `*IDN?` 完成设备身份校验，避免误连普通串口。
 - 10 Hz 查询电压、电流、功率和左右散热器温度。
 - 查询运行状态、锁存故障、恒流设定值和负载输入状态。
-- 设置 0～2.5 A 总恒流值，支持 A 路、B 路或 A+B 双路输出；双路模式将总电流均分。
+- 单路总恒流范围为 0～2.5 A。固件 0.3.8 起，A+B 双路总恒流范围为 0～6 A，两路均分设定值。
   固件 0.3.6 保留线性 DAC 环路，快速电流 AWD 仅作 2.6 A 安全切除；
   需要硬件栅极钳位（2N7002 跨 C3）才能消除使能尖峰。
 - 安全切换环路时先关闭负载、确认 OFF、将双路 DAC 归零，再切换模式；切换后保持 OFF。
@@ -24,7 +24,8 @@
   “应用电流”恢复自动控制，关闭负载则归零。
 - 「保护 → 设置保护阈值」读取并修改设备的过压、过流、过功率和过温阈值，
   支持恢复默认值。需要固件 0.3.7 或更新版本，关闭负载后才可修改。
-  当前未安装温度传感器的板卡只显示过温阈值。阈值由 MCU 执行，断电后恢复默认。
+  固件 0.3.8 的软件过流和过功率默认值为 6.50 A 和 110 W。阈值由 MCU 执行，断电后恢复默认。
+  当前未安装温度传感器的板卡只显示过温阈值。
 - 常规设置命令后读取 `SYST:ERR?`，再读回实际值。保护命令直接返回设备确认的阈值。
 - 实时电气参数和温度曲线，默认显示最近 60 秒。
 - “曲线工具”下拉菜单控制 CSV 曲线数据记录和曲线清空，并提供可滚动的原始通信日志。
@@ -315,12 +316,12 @@ if ($m7StressExit -ne 0) { throw 'Full M7 stress test failed.' }
 ## 打包 Windows 程序
 
 ```powershell
-python -m pip install -e ".[dev]"
-pyinstaller --noconfirm --windowed --name ElectronicLoadHost --collect-all pyqtgraph --collect-data electronic_load_gui run.py
+python -m pip install -e ".[dev]" -c scripts/windows-release-constraints.txt
+.\scripts\build-windows.ps1
 ```
 
-输出位于 `dist\ElectronicLoadHost`。首次发布前应在没有安装 Python 的电脑上测试
-串口枚举、连接、曲线和 CSV 保存功能。
+脚本以 `run.py` 为入口，在 `dist/` 生成 Windows x64 便携 ZIP 和 SHA-256 校验文件。
+从发布页下载 ZIP 后解压整个目录，再运行 `ElectronicLoadHost.exe`。
 
 ## 当前通信调度
 

@@ -36,7 +36,7 @@ from . import APP_NAME, __version__
 from .data_logger import CsvDataLogger
 from .device import ElectronicLoadDevice
 from .dialogs import DacControlDialog, ProtectionDialog
-from .domain import DacVoltages, DeviceStatus, MeasurementSnapshot
+from .domain import CurrentLimitDiagnostics, DacVoltages, DeviceStatus, MeasurementSnapshot
 from .help_dialog import HelpDialog
 from .services.workspace_manager import WorkspaceManager
 from .theme import PLACEHOLDER, STYLESHEET, set_tone
@@ -100,6 +100,7 @@ class MainWindow(QMainWindow):
         self.protection_dialog = ProtectionDialog(self)
         self.help_dialog: HelpDialog | None = None
         self._input_enabled = False
+        self._current_limit: CurrentLimitDiagnostics | None = None
         self._dac_supported = False
         self._dac_live_supported = False
         self._advanced_supported = False
@@ -376,6 +377,10 @@ class MainWindow(QMainWindow):
         self.fault_value = self._label(PLACEHOLDER, "summary")
         self.fault_value.setAccessibleName("故障状态")
         layout.addWidget(self.fault_value)
+        self.current_limit_value = self._label("", "summary")
+        self.current_limit_value.setAccessibleName("快速限流诊断")
+        self.current_limit_value.hide()
+        layout.addWidget(self.current_limit_value)
         menu = DeviceMenu(panel, self)
         menu.addSeparator()
         self.clear_fault_action = menu.addAction("清除故障")
@@ -479,10 +484,9 @@ class MainWindow(QMainWindow):
             "QDoubleSpinBox::up-button, QDoubleSpinBox::down-button "
             "{ width: 0; border: none; image: none; }"
         )
-        self.current_setpoint.setRange(0.0, 2.5)
         self.current_setpoint.setDecimals(3)
         self.current_setpoint.setSuffix(" A")
-        self.current_setpoint.setToolTip("总负载电流；双路模式下 A、B 各承担一半")
+        self._refresh_current_range()
         self.current_down_button = QPushButton("−")
         self.current_up_button = QPushButton("+")
         self.current_step_left_button = QPushButton("<")
@@ -626,6 +630,7 @@ class MainWindow(QMainWindow):
         self.device.identity_changed.connect(self.identity_text.setPlainText)
         self.device.measurements_updated.connect(self._on_measurements)
         self.device.status_updated.connect(self._on_status)
+        self.device.current_limit_updated.connect(self._on_current_limit)
         self.device.input_state_updated.connect(self._on_input_state)
         self.device.dac_voltages_updated.connect(self._on_dac_voltages)
         self.device.dac_capability_changed.connect(self._on_dac_capability_changed)
@@ -671,7 +676,9 @@ class MainWindow(QMainWindow):
     @Slot(bool, str)
     def _on_connection_changed(self, connected: bool, message: str) -> None:
         self.protection_dialog.set_context(
-            connected=connected, supported=self.device.protection_supported
+            connected=connected,
+            supported=self.device.protection_supported,
+            ranges=self.device.protection_ranges,
         )
         if connected and self.protection_dialog.isVisible():
             self.protection_dialog.read()
@@ -688,6 +695,7 @@ class MainWindow(QMainWindow):
         self.port_combo.setEnabled(not port_open)
         self.refresh_button.setEnabled(not port_open)
         self._set_controls_enabled(connected)
+        self._refresh_current_range()
         self._update_dac_controls()
         self._update_advanced_controls()
         if not connected:
@@ -710,6 +718,7 @@ class MainWindow(QMainWindow):
             ):
                 label.setText(PLACEHOLDER)
             self._update_fault_status(PLACEHOLDER)
+            self._on_current_limit(None)
             self._stop_recording()
             self._on_input_state(False)
         self._refresh_load_status()
@@ -805,6 +814,7 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def _on_channel_mode(self, mode: str) -> None:
         self._actual_channel_mode = mode
+        self._refresh_current_range()
         # Only initialize the requested selection once. Periodic device polling
         # must not overwrite an operator's pending A/B/BOTH choice before they
         # press the explicit safe-switch button.
@@ -814,6 +824,14 @@ class MainWindow(QMainWindow):
                 self.channel_mode_combo.setCurrentIndex(index)
             self._channel_mode_initialized = True
         self.apply_channel_mode_button.setText(f"安全切换（当前 {mode}）")
+
+    def _refresh_current_range(self) -> None:
+        maximum = self.device.maximum_current_a
+        with QSignalBlocker(self.current_setpoint):
+            self.current_setpoint.setRange(0.0, maximum)
+        if self._current_submitted_a is not None and self._current_submitted_a > maximum:
+            self._current_submitted_a = None
+        self.current_setpoint.setToolTip(f"当前模式总恒流上限 {maximum:.3f} A。双路模式下 A、B 各承担一半。")
 
     def _set_current_step(self, index: int) -> None:
         self._current_step_index = index % len(self.CURRENT_STEPS)
@@ -898,16 +916,34 @@ class MainWindow(QMainWindow):
             with QSignalBlocker(self.current_setpoint):
                 self.current_setpoint.setValue(requested)
 
+    @Slot(object)
+    def _on_current_limit(self, diagnostics: CurrentLimitDiagnostics | None) -> None:
+        self._current_limit = diagnostics
+        summary = ""
+        if diagnostics is not None:
+            if diagnostics.threshold_a > 0:
+                summary = (
+                    f"快速限流 {diagnostics.threshold_a:.3f} A · 累计 {diagnostics.event_count} 次\n"
+                    f"每次至少关断 {diagnostics.minimum_off_us / 1000:g} ms"
+                )
+            else:
+                summary = f"快速限流未启用 · 上次启用累计 {diagnostics.event_count} 次"
+        self.current_limit_value.setText(summary)
+        self.current_limit_value.setVisible(diagnostics is not None)
+        self._update_fault_status(self.fault_value.text())
+
     def _update_fault_status(self, fault: str) -> None:
         status_known = fault != PLACEHOLDER
         has_fault = status_known and fault.upper() != "NONE"
+        has_limit_events = self._current_limit is not None and self._current_limit.event_count > 0
         self.fault_value.setText(fault)
-        title = "有故障" if has_fault else "无故障"
+        title = "有故障" if has_fault else "限流记录" if has_limit_events else "无故障"
         self.fault_menu_button.setText(title if status_known else "故障")
-        self.fault_menu_button.setToolTip(f"故障状态：{fault}")
-        tone = "error" if has_fault else "muted"
-        set_tone(self.fault_value, tone)
-        set_tone(self.fault_menu_button, tone)
+        details = self.current_limit_value.text()
+        self.fault_menu_button.setToolTip(f"故障状态：{fault}\n{details}" if details else f"故障状态：{fault}")
+        set_tone(self.fault_value, "error" if has_fault else "muted")
+        set_tone(self.current_limit_value, "warning" if has_limit_events else "muted")
+        set_tone(self.fault_menu_button, "error" if has_fault else "warning" if has_limit_events else "muted")
 
     @Slot(bool)
     def _on_input_state(self, enabled: bool) -> None:
