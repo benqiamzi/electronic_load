@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "electronic-load-host"
 dynamic = ["version"]
-description = "Desktop controller for the STM32F411 electronic load"
+description = "电子负载与USB-PD综合测试平台"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -29,4 +29,4 @@ include = ["electronic_load_gui*"]
 version = {attr = "electronic_load_gui.__version__"}
 
 [tool.setuptools.package-data]
-electronic_load_gui = ["examples/*.drpd"]
+electronic_load_gui = ["examples/*.drpd", "examples/*.json"]

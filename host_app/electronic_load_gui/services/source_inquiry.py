@@ -126,7 +126,7 @@ class SourceInquiry(QObject):
         self.busy = False
         self.changed.emit(InquiryResult())
 
-    def send(self, request: InquiryRequest, capture_session=""):
+    def send(self, request: InquiryRequest, capture_session="", completed=None):
         if self.busy:
             return
         try:
@@ -144,9 +144,11 @@ class SourceInquiry(QObject):
         def finish(message, status=None, payload=None, received_us=None):
             if generation == self._generation:
                 self.busy = False
-                self.changed.emit(InquiryResult(request, message, status=status, payload=payload,
-                                                capture_session=capture_session, started_us=started_us,
-                                                received_us=received_us))
+                result = InquiryResult(request, message, status=status, payload=payload,
+                                       capture_session=capture_session, started_us=started_us, received_us=received_us)
+                self.changed.emit(result)
+                if completed is not None:
+                    completed(result)
 
         def query(command, received, errback=None):
             if generation == self._generation:

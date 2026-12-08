@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 import math
 import re
 
@@ -17,6 +18,7 @@ class MeasurementSnapshot:
     left_temperature_c: float
     right_temperature_c: float
     received_monotonic_s: float = 0.0
+    received_at: datetime | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +26,13 @@ class DeviceStatus:
     state: str
     fault: str
     requested_current_a: float
+
+
+@dataclass(frozen=True, slots=True)
+class CurrentLimitDiagnostics:
+    threshold_a: float
+    minimum_off_us: int
+    event_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +53,11 @@ class ProtectionThresholds:
         return self.voltage_v, self.current_a, self.power_w, self.temperature_c
 
 
-PROTECTION_RANGES = ((0.01, 30.0), (0.01, 2.75), (0.01, 50.0), (30.0, 80.0))
+ProtectionRanges = tuple[tuple[float, float], ...]
+LEGACY_PROTECTION_RANGES: ProtectionRanges = ((0.01, 36.0), (0.01, 5.5), (0.01, 50.0), (30.0, 80.0))
+PROTECTION_RANGES: ProtectionRanges = ((0.01, 36.0), (0.01, 6.5), (0.01, 110.0), (30.0, 80.0))
+SINGLE_CHANNEL_CURRENT_MAX_A = 2.5
+DUAL_CHANNEL_CURRENT_MAX_A = 6.0
 CHANNEL_MODES = ("A", "B", "BOTH")
 
 
@@ -90,6 +103,20 @@ def parse_status(line: str) -> DeviceStatus:
         fault=fields[1],
         requested_current_a=_finite_float(fields[2], "设定电流"),
     )
+
+
+def parse_current_limit(line: str) -> CurrentLimitDiagnostics:
+    fields = line.split(",")
+    if len(fields) != 3:
+        raise ResponseError(f"快速限流响应格式错误: {line!r}")
+    threshold_a = _finite_float(fields[0], "快速限流阈值")
+    try:
+        minimum_off_us, event_count = map(int, fields[1:])
+    except ValueError as exc:
+        raise ResponseError(f"快速限流响应格式错误: {line!r}") from exc
+    if min(threshold_a, minimum_off_us, event_count) < 0:
+        raise ResponseError(f"快速限流参数超出范围: {line!r}")
+    return CurrentLimitDiagnostics(threshold_a, minimum_off_us, event_count)
 
 
 _ERROR_PATTERN = re.compile(r'^\s*(-?\d+)\s*,\s*"(.*)"\s*$')
@@ -159,16 +186,18 @@ def parse_protection_thresholds(line: str) -> ProtectionThresholds:
     return ProtectionThresholds(*values, temperature_enabled=parse_switch_state(fields[4]))
 
 
-def format_protection_command(thresholds: ProtectionThresholds) -> str:
+def format_protection_command(
+    thresholds: ProtectionThresholds, *, ranges: ProtectionRanges = PROTECTION_RANGES
+) -> str:
     values = thresholds.values()
-    if not all(low <= value <= high for value, (low, high) in zip(values, PROTECTION_RANGES)):
+    if not all(low <= value <= high for value, (low, high) in zip(values, ranges)):
         raise ValueError("保护阈值超出允许范围")
     return "SYST:PROT " + ",".join(f"{value:.4f}" for value in values)
 
 
-def format_current_command(amps: float) -> str:
-    if not math.isfinite(amps) or not 0.0 <= amps <= 2.5:
-        raise ValueError("总恒流设定值必须在 0 A 到 2.5 A 之间")
+def format_current_command(amps: float, *, maximum_a: float = SINGLE_CHANNEL_CURRENT_MAX_A) -> str:
+    if not math.isfinite(amps) or not 0.0 <= amps <= maximum_a:
+        raise ValueError(f"当前模式的总恒流设定范围为 0～{maximum_a:g} A")
     return f"SOUR:CURR {amps:.4f}"
 
 

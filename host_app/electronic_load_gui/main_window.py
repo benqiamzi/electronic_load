@@ -5,7 +5,9 @@ from datetime import datetime
 from math import ceil
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QEvent, QIODevice, QObject, QSaveFile, QSignalBlocker, QSizeF, Qt, QTimer, Slot
+from PySide6.QtCore import (
+    QCoreApplication, QEvent, QIODevice, QObject, QSaveFile, QSignalBlocker, QSizeF, Qt, QTimer, Slot,
+)
 from PySide6.QtGui import QAction, QActionEvent, QCloseEvent, QFontDatabase, QKeySequence, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
     QComboBox,
@@ -36,8 +38,10 @@ from . import APP_NAME, __version__
 from .data_logger import CsvDataLogger
 from .device import ElectronicLoadDevice
 from .dialogs import DacControlDialog, ProtectionDialog
-from .domain import DacVoltages, DeviceStatus, MeasurementSnapshot
+from .domain import CurrentLimitDiagnostics, DacVoltages, DeviceStatus, MeasurementSnapshot
 from .help_dialog import HelpDialog
+from .integrated_test_workspace import IntegratedTestWorkspace
+from .services.integrated_test_controller import IntegratedTestController
 from .services.workspace_manager import WorkspaceManager
 from .theme import PLACEHOLDER, STYLESHEET, set_tone
 from .trend_widget import TrendWidget
@@ -100,6 +104,7 @@ class MainWindow(QMainWindow):
         self.protection_dialog = ProtectionDialog(self)
         self.help_dialog: HelpDialog | None = None
         self._input_enabled = False
+        self._current_limit: CurrentLimitDiagnostics | None = None
         self._dac_supported = False
         self._dac_live_supported = False
         self._advanced_supported = False
@@ -110,6 +115,7 @@ class MainWindow(QMainWindow):
         self._connection_failed = False
         self._closing = False
         self._close_deferred = False
+        self._close_requested = False
         self.workspace_manager = WorkspaceManager(self, settings)
         self._drpd_device_factory = drpd_device_factory
         self._build_ui()
@@ -163,7 +169,17 @@ class MainWindow(QMainWindow):
         self.workspace_stack.addWidget(self.pd_workspace)
         self.pd_workspace.status_changed.connect(self.pd_status.setText)
         self.pd_workspace.notice.connect(self._announce)
-        self.pd_workspace.closed.connect(self._pd_closed)
+        self.pd_workspace.closed.connect(self._resume_close)
+        history_path = self.pd_workspace.history_path
+        self.integrated_controller = IntegratedTestController(self.device, self.pd_workspace.device,
+                                                              history_path.with_name("integrated-tests.sqlite3"),
+                                                              history_path, self,
+                                                              load_current_gain=self.CURRENT_DISPLAY_GAIN)
+        self.integrated_controller.recording_finished.connect(self._resume_close)
+        self.integrated_workspace = IntegratedTestWorkspace(self.integrated_controller, self)
+        self.integrated_workspace.automation.finished.connect(self._resume_close)
+        self.integrated_workspace.history.work_finished.connect(self._resume_close)
+        self.workspace_stack.addWidget(self.integrated_workspace)
         self.workspace_selector.selected.connect(self.workspace_manager.select)
         self.workspace_manager.changed.connect(self._show_workspace)
         self._show_workspace(self.workspace_manager.index)
@@ -231,10 +247,10 @@ class MainWindow(QMainWindow):
         self.notice_menu = QMenu(self)
         self.notice_menu.addAction("暂无通知").setEnabled(False)
         toolbar.addWidget(self._menu_button("通知", self.notice_menu))
-        search = QAction("搜索", self)
-        search.setShortcut(QKeySequence.StandardKey.Find)
-        search.triggered.connect(self._search_workspace)
-        toolbar.addAction(search)
+        self._search_action = QAction("搜索", self)
+        self._search_action.setShortcut(QKeySequence.StandardKey.Find)
+        self._search_action.triggered.connect(self._search_workspace)
+        toolbar.addAction(self._search_action)
         settings_menu = QMenu(self)
         follow = settings_menu.addAction("自动跟随新捕获")
         follow.setCheckable(True)
@@ -272,7 +288,8 @@ class MainWindow(QMainWindow):
     def _show_workspace(self, index: int) -> None:
         self.workspace_selector.set_current(index)
         self.workspace_stack.setCurrentIndex(index)
-        self.setWindowTitle(APP_NAME if index == 0 else f"{APP_NAME} · USB PD 测试")
+        self.setWindowTitle(APP_NAME if index == 0 else f"{APP_NAME} · {self.workspace_selector.NAMES[index]}")
+        self._search_action.setVisible(index != 2)
         for action in self._load_toolbar_actions:
             action.setVisible(index == 0)
         for action in self._pd_toolbar_actions:
@@ -376,6 +393,10 @@ class MainWindow(QMainWindow):
         self.fault_value = self._label(PLACEHOLDER, "summary")
         self.fault_value.setAccessibleName("故障状态")
         layout.addWidget(self.fault_value)
+        self.current_limit_value = self._label("", "summary")
+        self.current_limit_value.setAccessibleName("快速限流诊断")
+        self.current_limit_value.hide()
+        layout.addWidget(self.current_limit_value)
         menu = DeviceMenu(panel, self)
         menu.addSeparator()
         self.clear_fault_action = menu.addAction("清除故障")
@@ -479,10 +500,9 @@ class MainWindow(QMainWindow):
             "QDoubleSpinBox::up-button, QDoubleSpinBox::down-button "
             "{ width: 0; border: none; image: none; }"
         )
-        self.current_setpoint.setRange(0.0, 2.5)
         self.current_setpoint.setDecimals(3)
         self.current_setpoint.setSuffix(" A")
-        self.current_setpoint.setToolTip("总负载电流；双路模式下 A、B 各承担一半")
+        self._refresh_current_range()
         self.current_down_button = QPushButton("−")
         self.current_up_button = QPushButton("+")
         self.current_step_left_button = QPushButton("<")
@@ -623,9 +643,12 @@ class MainWindow(QMainWindow):
         self.dac_dialog.apply_requested.connect(self._apply_dac_voltage)
         self.dac_dialog.zero_requested.connect(self._confirm_zero_dac)
         self.device.connection_changed.connect(self._on_connection_changed)
+        self.device.disconnecting_changed.connect(self._on_disconnecting_changed)
+        self.device.disconnect_finished.connect(self._on_disconnect_finished)
         self.device.identity_changed.connect(self.identity_text.setPlainText)
         self.device.measurements_updated.connect(self._on_measurements)
         self.device.status_updated.connect(self._on_status)
+        self.device.current_limit_updated.connect(self._on_current_limit)
         self.device.input_state_updated.connect(self._on_input_state)
         self.device.dac_voltages_updated.connect(self._on_dac_voltages)
         self.device.dac_capability_changed.connect(self._on_dac_capability_changed)
@@ -671,7 +694,9 @@ class MainWindow(QMainWindow):
     @Slot(bool, str)
     def _on_connection_changed(self, connected: bool, message: str) -> None:
         self.protection_dialog.set_context(
-            connected=connected, supported=self.device.protection_supported
+            connected=connected,
+            supported=self.device.protection_supported,
+            ranges=self.device.protection_ranges,
         )
         if connected and self.protection_dialog.isVisible():
             self.protection_dialog.read()
@@ -688,6 +713,7 @@ class MainWindow(QMainWindow):
         self.port_combo.setEnabled(not port_open)
         self.refresh_button.setEnabled(not port_open)
         self._set_controls_enabled(connected)
+        self._refresh_current_range()
         self._update_dac_controls()
         self._update_advanced_controls()
         if not connected:
@@ -710,9 +736,28 @@ class MainWindow(QMainWindow):
             ):
                 label.setText(PLACEHOLDER)
             self._update_fault_status(PLACEHOLDER)
+            self._on_current_limit(None)
             self._stop_recording()
             self._on_input_state(False)
         self._refresh_load_status()
+
+    @Slot(bool)
+    def _on_disconnecting_changed(self, pending: bool) -> None:
+        self.connect_button.setEnabled(not pending)
+        self.connect_button.setText("正在关闭输入…" if pending else ("断开" if self.device.transport.is_open else "连接"))
+        self._set_controls_enabled(self.device.is_connected and not pending)
+        self._update_dac_controls()
+        self._update_advanced_controls()
+
+    @Slot(bool)
+    def _on_disconnect_finished(self, confirmed: bool) -> None:
+        if not self._close_requested or self._closing:
+            return
+        if confirmed:
+            self._resume_close()
+        else:
+            self._close_requested = False
+            self.setEnabled(True)
 
     def _set_controls_enabled(self, enabled: bool) -> None:
         for widget in self._control_widgets:
@@ -739,7 +784,7 @@ class MainWindow(QMainWindow):
         self._update_dac_controls()
 
     def _update_dac_controls(self) -> None:
-        connected = self.device.is_connected
+        connected = self.device.is_connected and not self.device.disconnecting
         configurable = connected and self._dac_supported and (
             not self._input_enabled or self._dac_live_supported
         )
@@ -762,7 +807,7 @@ class MainWindow(QMainWindow):
         self._update_advanced_controls()
 
     def _update_advanced_controls(self) -> None:
-        enabled = self.device.is_connected and self._advanced_supported
+        enabled = self.device.is_connected and not self.device.disconnecting and self._advanced_supported
         for widget in (
             self.channel_mode_combo,
             self.apply_channel_mode_button,
@@ -805,6 +850,7 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def _on_channel_mode(self, mode: str) -> None:
         self._actual_channel_mode = mode
+        self._refresh_current_range()
         # Only initialize the requested selection once. Periodic device polling
         # must not overwrite an operator's pending A/B/BOTH choice before they
         # press the explicit safe-switch button.
@@ -814,6 +860,14 @@ class MainWindow(QMainWindow):
                 self.channel_mode_combo.setCurrentIndex(index)
             self._channel_mode_initialized = True
         self.apply_channel_mode_button.setText(f"安全切换（当前 {mode}）")
+
+    def _refresh_current_range(self) -> None:
+        maximum = self.device.maximum_current_a
+        with QSignalBlocker(self.current_setpoint):
+            self.current_setpoint.setRange(0.0, maximum)
+        if self._current_submitted_a is not None and self._current_submitted_a > maximum:
+            self._current_submitted_a = None
+        self.current_setpoint.setToolTip(f"当前模式总恒流上限 {maximum:.3f} A。双路模式下 A、B 各承担一半。")
 
     def _set_current_step(self, index: int) -> None:
         self._current_step_index = index % len(self.CURRENT_STEPS)
@@ -898,16 +952,34 @@ class MainWindow(QMainWindow):
             with QSignalBlocker(self.current_setpoint):
                 self.current_setpoint.setValue(requested)
 
+    @Slot(object)
+    def _on_current_limit(self, diagnostics: CurrentLimitDiagnostics | None) -> None:
+        self._current_limit = diagnostics
+        summary = ""
+        if diagnostics is not None:
+            if diagnostics.threshold_a > 0:
+                summary = (
+                    f"快速限流 {diagnostics.threshold_a:.3f} A · 累计 {diagnostics.event_count} 次\n"
+                    f"每次至少关断 {diagnostics.minimum_off_us / 1000:g} ms"
+                )
+            else:
+                summary = f"快速限流未启用 · 上次启用累计 {diagnostics.event_count} 次"
+        self.current_limit_value.setText(summary)
+        self.current_limit_value.setVisible(diagnostics is not None)
+        self._update_fault_status(self.fault_value.text())
+
     def _update_fault_status(self, fault: str) -> None:
         status_known = fault != PLACEHOLDER
         has_fault = status_known and fault.upper() != "NONE"
+        has_limit_events = self._current_limit is not None and self._current_limit.event_count > 0
         self.fault_value.setText(fault)
-        title = "有故障" if has_fault else "无故障"
+        title = "有故障" if has_fault else "限流记录" if has_limit_events else "无故障"
         self.fault_menu_button.setText(title if status_known else "故障")
-        self.fault_menu_button.setToolTip(f"故障状态：{fault}")
-        tone = "error" if has_fault else "muted"
-        set_tone(self.fault_value, tone)
-        set_tone(self.fault_menu_button, tone)
+        details = self.current_limit_value.text()
+        self.fault_menu_button.setToolTip(f"故障状态：{fault}\n{details}" if details else f"故障状态：{fault}")
+        set_tone(self.fault_value, "error" if has_fault else "muted")
+        set_tone(self.current_limit_value, "warning" if has_limit_events else "muted")
+        set_tone(self.fault_menu_button, "error" if has_fault else "warning" if has_limit_events else "muted")
 
     @Slot(bool)
     def _on_input_state(self, enabled: bool) -> None:
@@ -989,31 +1061,52 @@ class MainWindow(QMainWindow):
             return
         self.statusBar().showMessage(f"通信日志已保存到 {path}", 6000)
 
-    def _pd_closed(self) -> None:
-        if self._close_deferred:
+    def _resume_close(self) -> None:
+        if (self._close_requested and not self.integrated_workspace.automation.active
+                and not self.device.disconnecting and not self._closing):
+            QTimer.singleShot(0, self.close)
+        elif self._close_deferred and not self._workers_running():
             self._close_deferred = False
             QTimer.singleShot(0, self.close)
 
+    def _workers_running(self) -> bool:
+        return (self.pd_workspace.running or self.integrated_controller.active or self.integrated_workspace.history.busy
+                or self.integrated_workspace.automation.active)
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API
         if not self._closing:
-            if self.isVisible() and (self.pd_workspace.busy or self.logger.is_active):
+            automation = self.integrated_workspace.automation
+            if not self._close_requested and self.isVisible() and (
+                    self.pd_workspace.busy or self.logger.is_active or self.integrated_controller.active or automation.active):
                 choice = QMessageBox.question(self, "退出上位机", "有捕获、回放或记录需要处理。可取消并先保存捕获。仍要退出？",
                                               QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                                               QMessageBox.StandardButton.Cancel)
                 if choice != QMessageBox.StandardButton.Yes:
                     event.ignore()
                     return
+            self._close_requested = True
+            if automation.active:
+                self.setEnabled(False)
+                automation.cancel()
+                event.ignore()
+                return
+            if self.device.transport.is_open:
+                self.setEnabled(False)
+                event.ignore()
+                self.device.disconnect_device()
+                return
             self._closing = True
-            running = self.pd_workspace.running
+            running = self._workers_running()
             self._close_deferred = running
+            self.integrated_controller.shutdown()
+            self.integrated_workspace.shutdown()
             self.pd_workspace.shutdown()
             if running:
                 self.setEnabled(False)
                 event.ignore()
                 return
-        elif self.pd_workspace.running:
+        elif self._workers_running():
             event.ignore()
             return
         self._stop_recording()
-        self.device.disconnect_device()
         event.accept()

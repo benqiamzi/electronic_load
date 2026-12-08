@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory, mkstemp
 from time import monotonic
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 from PySide6.QtCore import QEventLoop, QObject, QSettings, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtTest import QTest
@@ -19,6 +20,8 @@ from electronic_load_gui.main_window import MainWindow
 from electronic_load_gui.protocols.usb_pd import parse_capture
 from electronic_load_gui.services.capture_file import CaptureJournal, CaptureReader
 from electronic_load_gui.services.analysis_service import AnalysisService
+from electronic_load_gui.services.integrated_session_package import IntegratedSessionPackage
+from electronic_load_gui.services.integrated_test_store import IntegratedTestStore
 from electronic_load_gui.services.log_service import Annotation, LogService
 from electronic_load_gui.services.session_package import SessionPackage
 from electronic_load_gui.services.sink_capabilities import SinkRequest
@@ -49,6 +52,7 @@ class SimulatedDrpdTransport(QObject):
         self.role = "SINK"
         self.vbus_status = "ENABLED,NONE,NONE"
         self.sink_state = "PE_SNK_READY"
+        self.epr_entry = "ON"
         self.source_pdos = ("FIXED,5,3,", "SPR_PPS,5,11,5,", "EPR_AVS,15,28,140", "SPR_AVS,9,20,5,3")
         self.contract = ("FIXED,5,3", 5000, 3000)
         self.request_status = "ACCEPTED,0,5000,3000"
@@ -58,6 +62,7 @@ class SimulatedDrpdTransport(QObject):
         self.inquiry_id = 0
         self.inquiry_clock = 1000
         self.on_inquiry = None
+        self.on_capture_stop = None
         self.remove_device.connect(self.unplug)
 
     def open(self, port):
@@ -81,7 +86,7 @@ class SimulatedDrpdTransport(QObject):
         self.commands.append(command)
         responses = {"*IDN?": '"MTA",Dr.PD,test,1.0.0-beta.1', "BUS:CC:CAP:CYCLETIME?": "10",
                      "BUS:CC:CAP:EN?": "ON" if self.enabled else "OFF", "SINK:STATUS?": self.sink_state,
-                     "SINK:EPR:EN?": "ON", "SINK:CAP:EPR:COUNT?": "0", "BUS:CC:CAP:COUNT?": str(len(self.queue)),
+                     "SINK:EPR:EN?": self.epr_entry, "SINK:CAP:EPR:COUNT?": "0", "BUS:CC:CAP:COUNT?": str(len(self.queue)),
                      "MEAS:ALL?": "4974734490,5.11,0.00,1.72,0.01,0.01,0.01,2.95,0.01,1.63,4974731430,6,34",
                      "BUS:CC:ROLE?": f"{self.role},ATTACHED,DUT,CC1,USDS,CC1", "BUS:VBUS:STAT?": self.vbus_status,
                      "BUS:VBUS:OVPT?": "48", "BUS:VBUS:OCPT?": "5", "SINK:STATUS:ERROR?": "0",
@@ -107,6 +112,8 @@ class SimulatedDrpdTransport(QObject):
                 self.enabled = True
             elif command == "BUS:CC:CAP:EN OFF":
                 self.enabled = False
+                if self.on_capture_stop is not None:
+                    self.on_capture_stop()
             elif command.startswith("BUS:CC:ROLE "):
                 self.role = command.split()[-1]
             elif command.startswith("SINK:INQ "):
@@ -131,6 +138,8 @@ class SimulatedDrpdTransport(QObject):
                     self.queue.extend(self.wires)
             elif command.startswith("SINK:PDO ") and self.on_sink_request is not None:
                 self.on_sink_request(command.split()[1])
+            elif command == "SINK:EPR:EN OFF":
+                self.epr_entry = "OFF"
             return self.is_open
         QTimer.singleShot(0, self, lambda: self.bytes_received.emit(response) if self.is_open else None)
         return self.is_open
@@ -148,11 +157,13 @@ class PdWorkspaceTests(unittest.TestCase):
         self.settings = QSettings(str(self.directory / "ui.ini"), QSettings.Format.IniFormat)
         wires = tuple(bytes.fromhex(line) for line in (FIXTURES / "usb_pd_m7_cuktech10mini_blocks.txt").read_text().splitlines())
         self.transport = None
+        self.connect_with_capture_on = False
 
         def device_factory(parent):
             device = QObject(parent)
             device.transport = SimulatedDrpdTransport(device, wires)
             self.transport = device.transport
+            self.transport.enabled = self.connect_with_capture_on
             device.protocol = DrpdProtocolClient(device.transport, device, timeout_ms=250)
             device.capture = CaptureClient(device.protocol, device, max_records_per_drain=8)
             return device
@@ -166,10 +177,9 @@ class PdWorkspaceTests(unittest.TestCase):
         self.addCleanup(self._close)
 
     def _close(self):
-        self.ws.shutdown()
-        self.wait(lambda: not self.ws.running)
-        self.window._closing = True
+        self.window.hide()
         self.window.close()
+        self.wait(lambda: not self.window._workers_running())
 
     def wait(self, predicate, *, limit=4.0):
         deadline = monotonic() + limit
@@ -178,6 +188,282 @@ class PdWorkspaceTests(unittest.TestCase):
             QTimer.singleShot(10, loop.quit)
             loop.exec()
         self.assertTrue(predicate(), f"Live {self.ws.device.state!r}; replay {self.ws._replay!r}")
+
+    def _start_integrated(self):
+        controller = self.window.integrated_controller
+        self.assertIs(controller.load, self.window.device)
+        self.assertIs(controller.drpd, self.ws.device)
+        self.assertFalse(controller.can_start)
+        self.ws.device.connect_port("COM99")
+        self.wait(lambda: self.ws.device.state.connection == "connected" and self.ws.device.state.device_capture is False)
+        self.window.device.identity_changed.emit("ElectronicLoad,EL-F411,test,0.3.8")
+        self.window.device.connection_changed.emit(True, "已连接模拟电子负载")
+        self.window.workspace_manager.select(2)
+        self.window.integrated_workspace.session_name.setText("双机回归")
+        self.window.integrated_workspace.start_button.click()
+        self.addCleanup(lambda: (controller.shutdown(), self.wait(lambda: not controller.active)))
+        self.wait(lambda: controller.state == "RECORDING")
+        self.assertEqual(self.settings.value("workspace/active"), "integrated_test")
+        return controller
+
+    def test_automation_waits_for_sink_transition_only_before_enable(self):
+        device = self.ws.device
+        replies = {}
+        device.automation_reply.connect(lambda token, payload, error: replies.update({token: (payload, error)}))
+        device.connect_port("COM99")
+        self.wait(lambda: device.state.can_inquire_source)
+        device.automation_guard.emit(True)
+        self.transport.sink_state = "PE_SNK_TRANSITION_SINK"
+        device.automation_query.emit("loaded", "read_contract")
+        self.wait(lambda: "loaded" in replies)
+        self.assertIn("PE_SNK_TRANSITION_SINK", replies["loaded"][1])
+
+        before = self.transport.commands.count("SINK:STATUS?")
+        device.automation_query.emit("off", "read_contract_before_enable")
+        self.wait(lambda: self.transport.commands.count("SINK:STATUS?") >= before + 2)
+        self.assertNotIn("off", replies)
+        self.transport.sink_state = "PE_SNK_READY"
+        self.wait(lambda: "off" in replies)
+        self.assertEqual(replies["off"], ({"kind": "FIXED", "voltage_v": 5.0, "current_a": 3.0}, ""))
+        device.automation_guard.emit(False)
+
+    def test_integrated_workspace_records_final_pd_batch_once_and_verifies_files(self):
+        controller = self._start_integrated()
+        workspace = self.window.integrated_workspace
+        self.assertTrue(controller.can_finish)
+        self.assertEqual(self.ws.device.state.capture_owner, controller.session_id)
+        self.window.show()
+        self.addCleanup(self.window.hide)
+        self.window.device._accept_measurements("5.20,1.25,6.50,26.1,27.2")
+        self.window.workspace_manager.select(1)
+        acknowledged = []
+        received_batches = []
+        self.ws.device.acknowledge.connect(acknowledged.append)
+        self.ws.device.batch_ready.connect(lambda events, token: received_batches.append((token, controller.can_finish)))
+        self.wait(lambda: self.ws.device.state.last_communication and workspace._drpd_samples)
+
+        # These records arrive only after the capture OFF command in the existing workspace.
+        self.transport.on_capture_stop = lambda: self.transport.queue.extend(self.transport.wires[:3])
+        self.window.workspace_manager.select(2)
+        workspace.finish_button.click()
+        workspace.finish_button.click()
+        self.wait(lambda: controller.state == "FINALIZED", limit=8)
+        self.assertEqual(self.transport.opens, 1)
+        self.assertEqual(acknowledged, [token for token, _ in received_batches])
+        self.assertTrue(received_batches)
+        self.assertTrue(all(not finished for _, finished in received_batches))
+        self.wait(lambda: workspace.event_list.topLevelItemCount() == 3)
+        workspace.event_list.setCurrentItem(workspace.event_list.topLevelItem(0))
+        self.assertFalse(workspace.follow.isChecked())
+        self.assertIn("主机记录接收", workspace.event_detail.toPlainText())
+        self.assertTrue(all(cursor.isVisible() for cursor in workspace._cursor))
+        self.assertFalse(workspace.finish_button.isEnabled())
+        session_id = controller.session_id
+        package = self.directory / "roundtrip.itest-session"
+        with IntegratedTestStore(controller.path) as store:
+            header = store.session(session_id)
+            self.assertEqual(header["name"], "双机回归")
+            self.assertEqual(header["dropped"], 0)
+            self.assertEqual(json.loads(next(store.events(session_id, "measurement"))["payload"])["current_a"], 1.25)
+            payloads = [json.loads(row["payload"]) for row in store.events(session_id, "protocol_event")]
+            before = [tuple(row) for row in store.events(session_id)]
+            with LogService(self.ws.history_path) as pd_history:
+                pd_history.remove(header["capture_id"])
+            manifest = IntegratedSessionPackage().export(store, session_id, package)
+        self.assertEqual(manifest["counts"]["load/measurements.csv"], 1)
+        self.assertGreater(manifest["counts"]["usb_pd/telemetry.csv"], 0)
+        self.assertEqual([payload["batch_position"] for payload in payloads], [1, 2, 3])
+        self.assertTrue(all(payload["raw_hex"] and payload["time_source"] == "host_record_received" for payload in payloads))
+        with IntegratedTestStore(self.directory / "imported" / "history.sqlite3") as store:
+            package_api = IntegratedSessionPackage()
+            self.assertEqual(package_api.restore(store, package), (session_id, True))
+            self.assertEqual(package_api.restore(store, package), (session_id, False))
+            self.assertEqual(before, [tuple(row) for row in store.events(session_id)])
+            self.assertEqual(store.session(session_id), header)
+            with self.assertRaises(InterruptedError):
+                package_api.restore(store, package, lambda: True)
+            invalid = self.directory / "invalid.itest-session"
+            with ZipFile(package) as source, ZipFile(invalid, "w") as target:
+                for name in source.namelist():
+                    target.writestr(name, b"garbled" if name == "events/timeline.jsonl" else source.read(name))
+            with self.assertRaises(ValueError):
+                package_api.restore(store, invalid)
+            unsupported = self.directory / "unsupported.itest-session"
+            with ZipFile(package) as source, ZipFile(unsupported, "w") as target:
+                for name in source.namelist():
+                    data = source.read(name)
+                    if name == "manifest.json":
+                        document = json.loads(data)
+                        document["version"] = 2
+                        data = json.dumps(document).encode("utf-8")
+                    target.writestr(name, data)
+            with self.assertRaisesRegex(ValueError, "版本不受支持"):
+                package_api.restore(store, unsupported)
+            conflict = self.directory / "conflict.itest-session"
+            with ZipFile(package) as source, ZipFile(conflict, "w") as target:
+                for name in source.namelist():
+                    data = source.read(name)
+                    if name == "manifest.json":
+                        changed = json.loads(data)
+                        changed["session"]["name"] = changed["session"]["metadata"]["name"] = "名称冲突"
+                        data = json.dumps(changed, ensure_ascii=False).encode("utf-8")
+                    target.writestr(name, data)
+            with self.assertRaisesRegex(ValueError, "内容不同"):
+                package_api.restore(store, conflict)
+            self.assertEqual(store.session(session_id), header)
+            self.assertEqual(len(store.sessions()), 1)
+
+        with IntegratedTestStore(self.directory / "cancelled.sqlite3") as store:
+            original = IntegratedTestStore.append
+            cancelled = False
+
+            def cancel_after_insert(current, rows):
+                nonlocal cancelled
+                original(current, rows)
+                cancelled = True
+
+            with patch.object(IntegratedTestStore, "append", cancel_after_insert), self.assertRaises(InterruptedError):
+                IntegratedSessionPackage().restore(store, package, lambda: cancelled)
+            self.assertEqual(store.sessions(), [])
+
+        workspace.history_button.setChecked(True)
+        self.wait(lambda: workspace.history.open_button.isEnabled())
+        workspace.history.open_button.click()
+        self.wait(lambda: workspace._view_data is not None)
+        self.assertEqual(workspace.event_list.topLevelItemCount(), 3)
+        workspace.position.setValue(workspace.SLIDER_STEPS)
+        self.assertEqual(workspace._played_ns, header["duration_ns"])
+        workspace.event_list.setCurrentItem(workspace.event_list.topLevelItem(0))
+        self.assertTrue(workspace.raw_frame.isEnabled())
+        workspace.play.click()
+        self.wait(lambda: workspace._play_anchor is not None or workspace._played_ns == header["duration_ns"])
+        workspace.return_live.click()
+        self.assertIsNone(workspace._replay)
+
+    def test_integrated_workspace_disconnect_preserves_partial_session(self):
+        controller = self._start_integrated()
+        self.window.device._accept_measurements("5.20,1.25,6.50,26.1,27.2")
+        self.window.device.connection_changed.emit(False, "连接已断开")
+        self.wait(lambda: controller.state == "FAILED")
+        self.assertFalse(controller.load_connected)
+        self.assertFalse(controller.can_finish)
+        with IntegratedTestStore(controller.path) as store:
+            header = store.session(controller.session_id)
+            self.assertEqual(header["status"], "FAILED")
+            self.assertIn("电子负载已断开", header["reason"])
+            self.assertEqual(len(list(store.events(controller.session_id, "measurement"))), 1)
+
+    def test_drpd_reopen_drains_retired_capture_before_starting_a_new_session(self):
+        controller = self._start_integrated()
+        drpd = self.ws.device
+        old_session, old_capture = controller.session_id, drpd.state.capture_session_id
+
+        def tail_after_stop():
+            self.transport.queue.extend(self.transport.wires[:1])
+
+        self.transport.on_capture_stop = tail_after_stop
+        self.transport.remove_device.emit()
+        self.wait(lambda: controller.state == "FAILED" and drpd.state.connection == "error")
+        self.assertFalse(drpd.state.capture_drained)
+        self.assertFalse(controller.can_start)
+
+        batches = []
+        drpd.batch_ready.connect(lambda events, _token: batches.extend(events))
+        drpd.connect_port("COM99")
+        self.wait(lambda: drpd.state.recovered_capture_session_id == old_capture and controller.can_start)
+        self.assertTrue(drpd.state.capture_drained)
+        self.assertEqual(drpd.state.queue, 0)
+        self.assertTrue(batches)
+        self.assertTrue(all(event.session_id == old_capture for event in batches))
+
+        self.transport.on_capture_stop = None
+        controller.start("重连后的新会话")
+        self.wait(lambda: controller.state == "RECORDING")
+        self.assertNotEqual(controller.session_id, old_session)
+        self.assertNotEqual(drpd.state.capture_session_id, old_capture)
+        self.assertEqual(drpd.state.recovered_capture_session_id, "")
+        controller.finish()
+        self.wait(lambda: controller.state == "FINALIZED")
+        with IntegratedTestStore(controller.path) as store:
+            self.assertEqual(store.session(old_session)["status"], "FAILED")
+            self.assertEqual(list(store.events(controller.session_id, "protocol_event")), [])
+
+    def test_stopping_capture_left_running_by_previous_process_keeps_separate_segment(self):
+        drpd = self.ws.device
+        self.connect_with_capture_on = True
+        drpd.connect_port("COM99")
+        self.wait(lambda: drpd.state.connection == "connected" and drpd.state.device_capture is True)
+        self.assertFalse(self.ws.go.isEnabled())
+        self.assertTrue(self.ws.halt.isEnabled())
+        self.transport.on_capture_stop = lambda: self.transport.queue.extend(self.transport.wires[:1])
+
+        self.ws.halt.trigger()
+        self.wait(lambda: drpd.state.recovered_capture_session_id and drpd.state.capture_drained)
+        retired = drpd.state.recovered_capture_session_id
+        self.assertFalse(drpd.state.device_capture)
+        self.assertEqual(drpd.state.queue, 0)
+        with CaptureReader(drpd._path) as capture:
+            self.assertTrue(capture.metadata["recovered_without_owner"])
+            self.assertEqual([event.session_id for event in capture if event.record is not None], [retired])
+
+        self.transport.on_capture_stop = None
+        self.ws.go.trigger()
+        self.wait(lambda: drpd.state.capture == "running")
+        self.assertNotEqual(drpd.state.capture_session_id, retired)
+
+    def test_integrated_workspace_ignores_duplicate_start_and_flushes_on_exit(self):
+        controller = self._start_integrated()
+        controller.start("重复开始")
+        self.assertEqual(controller.session_name, "双机回归")
+        self.window.close()
+        self.wait(lambda: controller.state == "FAILED" and not self.ws.running)
+        with IntegratedTestStore(controller.path) as store:
+            self.assertIn("软件退出", store.session(controller.session_id)["reason"])
+        self.assertEqual(controller.progress.pending, 0)
+
+    def test_integrated_workspace_marks_unconfirmed_capture_stop_failed(self):
+        controller = self._start_integrated()
+        self.transport.on_capture_stop = lambda: setattr(self.transport, "enabled", True)
+        controller.finish()
+        self.wait(lambda: controller.state == "FAILED")
+        self.assertFalse(controller.can_finish)
+        self.assertFalse(self.ws.device.state.capture_drained)
+        self.assertIn("确认队列排空前结束", controller.progress.reason)
+
+    def test_integrated_workspace_stops_waiting_when_drain_makes_no_progress(self):
+        controller = self._start_integrated()
+        controller.finish()
+        self.assertEqual(controller.state, "DRAINING")
+        controller._capture_progress -= 31_000_000_000
+        controller._update_recorder()
+        self.wait(lambda: controller.state == "FAILED")
+        self.assertIn("超过 30 秒未见排空进展", controller.progress.reason)
+        self.wait(lambda: self.ws.device.state.capture_drained)
+
+    def test_integrated_workspace_leaves_independent_capture_owned_by_pd_page(self):
+        self.ws.device.connect_port("COM99")
+        self.wait(lambda: self.ws.device.state.connection == "connected" and self.ws.device.state.device_capture is False)
+        self.window.device.connection_changed.emit(True, "模拟电子负载")
+        self.ws.go.trigger()
+        self.wait(lambda: self.ws.device.state.capture == "running")
+        controller = self.window.integrated_controller
+        self.assertFalse(controller.can_start)
+        controller.start("应保持原捕获")
+        controller.finish()
+        self.assertEqual(controller.state, "IDLE")
+        self.assertEqual(self.ws.device.state.capture, "running")
+        self.assertEqual(self.ws.device.state.capture_owner, "")
+
+    def test_integrated_workspace_restores_third_page_and_keeps_existing_toolbar_actions_separate(self):
+        self.settings.setValue("workspace/active", "integrated_test")
+        restored = MainWindow(settings=self.settings)
+        self.addCleanup(restored.close)
+        self.assertIs(restored.workspace_stack.currentWidget(), restored.integrated_workspace)
+        self.assertFalse(any(action.isVisible() for action in (*restored._load_toolbar_actions,
+                                                               *restored._pd_toolbar_actions)))
+        restored.workspace_manager.select(0)
+        self.assertTrue(all(action.isVisible() for action in restored._load_toolbar_actions))
+        self.assertFalse(any(action.isVisible() for action in restored._pd_toolbar_actions))
 
     def test_bundled_example_replays_and_exports_without_hardware(self):
         self.settings.setValue("pd/open_dir", str(self.directory))
@@ -681,6 +967,76 @@ class PdWorkspaceTests(unittest.TestCase):
         self.assertEqual(report["request"]["voltage_mv"], 5040)
         self.assertTrue(report["capture_session"])
         self.assertEqual(report["frames"], [["Request", 3], ["Accept", 4], ["PS_RDY", 5]])
+
+    def _prepare_automatic_pps(self):
+        device = self.ws.device
+        replies = {}
+        device.automation_reply.connect(lambda token, payload, error: replies.update({token: (payload, error)}))
+        device.connect_port("COM99")
+        self.wait(lambda: device.state.can_inquire_source and device.state.device_capture is False)
+        device.automation_guard.emit(True)
+        device.automation_query.emit("policy", "prepare_spr")
+        self.wait(lambda: "policy" in replies)
+        self.assertEqual(replies["policy"], ({"epr_entry": "OFF"}, ""))
+        self.assertIn("SINK:EPR:EN OFF", self.transport.commands)
+        device.start_owned_capture.emit("automation")
+        self.wait(lambda: device.state.capture == "running")
+        device.automation_query.emit("capabilities", "read_spr_pdos")
+        self.wait(lambda: "capabilities" in replies)
+        pdos, error = replies["capabilities"]
+        self.assertFalse(error)
+        return device, replies, pdos[1]
+
+    @staticmethod
+    def _spr_packet(stamp, header, *words):
+        return capture_wire(replace(synthetic_message(header, words), start_timestamp_us=stamp,
+                                    end_timestamp_us=stamp + 50))
+
+    def test_automatic_pps_checks_wire_evidence_even_with_an_identical_cached_contract(self):
+        device, replies, pdo = self._prepare_automatic_pps()
+        transport = self.transport
+        rdo = (2 << 28) | (1 << 24) | (252 << 9) | 10
+        transport.contract = ("SPR_PPS,5,11,5", 5040, 500)
+        transport.request_status = "ACCEPTED,1,5040,500"
+
+        def accepted(_parameters):
+            transport.queue.extend((self._spr_packet(1100, 0x1082, rdo), self._spr_packet(1200, 0x0183)))
+
+        transport.on_sink_request = accepted
+        device.automation_spr_request.emit("point", SinkRequest(pdo, 5040, 500))
+        self.wait(lambda: "SINK:PDO 1,5040,500" in transport.commands and not transport.queue)
+        self.assertNotIn("point", replies)
+        transport.queue.append(self._spr_packet(1300, 0x0386))
+        self.wait(lambda: "point" in replies)
+        result, error = replies["point"]
+        self.assertFalse(error)
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["frames"], (("Request", 1), ("Accept", 2), ("PS_RDY", 3)))
+
+    def test_automatic_spr_reports_reject_wait_and_reset(self):
+        device, replies, pdo = self._prepare_automatic_pps()
+        transport = self.transport
+        rdo = (2 << 28) | (1 << 24) | (252 << 9) | 10
+        for run, (status, header, expected) in enumerate((
+            ("REJECTED", 0x0184, "拒绝"), ("WAIT", 0x018C, "等待"), ("TIMEOUT", None, "超时"),
+            ("ACCEPTED", 0x018D, "Soft_Reset"),
+        ), start=1):
+            transport.inquiry_clock = run * 1000
+            token = str(run)
+
+            def response(parameters):
+                stamp = transport.inquiry_clock
+                transport.request_status = f"{status},{parameters}"
+                transport.queue.append(self._spr_packet(stamp + 100, 0x1082, rdo))
+                if header is not None:
+                    transport.queue.append(self._spr_packet(stamp + 200, header))
+
+            transport.on_sink_request = response
+            device.automation_spr_request.emit(token, SinkRequest(pdo, 5040, 500))
+            self.wait(lambda: token in replies)
+            result, error = replies[token]
+            self.assertFalse(result["verified"])
+            self.assertIn(expected, error)
 
     def test_sink_fixed_rejection_and_existing_identical_contract(self):
         page = self._read_sink_dialog()

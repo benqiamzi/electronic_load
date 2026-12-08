@@ -33,10 +33,12 @@ class ProtocolClient(QObject):
         self._queue: deque[_Request] = deque()
         self._pending: _Request | None = None
         self._keys: set[str] = set()
+        self.response_synchronized = True
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._on_timeout)
         self._transport.line_received.connect(self._on_line)
+        self._transport.opened.connect(self._on_opened)
         self._transport.closed.connect(self.clear)
 
     @property
@@ -81,12 +83,23 @@ class ProtocolClient(QObject):
         self._pending = None
         self._keys.clear()
 
+    @Slot(str)
+    def _on_opened(self, _port: str) -> None:
+        self.response_synchronized = True
+
+    def discard_queued(self) -> None:
+        # A query already on the wire still owns its response.
+        while self._queue:
+            self._remove_key(self._queue.popleft())
+
     def _pump(self) -> None:
         if self._pending is not None or not self._queue:
             return
         request = self._queue.popleft()
         if not self._transport.write_line(request.command):
-            self._finish_with_error(request, f"发送命令失败: {request.command}")
+            self.response_synchronized = False
+            self._remove_key(request)
+            self._report_request_error(request, f"发送命令失败: {request.command}")
             QTimer.singleShot(0, self._pump)
             return
         if not request.expects_response:
@@ -100,6 +113,7 @@ class ProtocolClient(QObject):
     def _on_line(self, line: str) -> None:
         request = self._pending
         if request is None:
+            self.response_synchronized = False
             self.unsolicited_line.emit(line)
             return
         self._timer.stop()
@@ -109,7 +123,7 @@ class ProtocolClient(QObject):
             try:
                 request.callback(line)
             except Exception as exc:  # callbacks are the protocol boundary
-                self.error_occurred.emit(f"处理 {request.command} 响应失败: {exc}")
+                self._report_request_error(request, f"处理 {request.command} 响应失败: {exc}")
         self._pump()
 
     @Slot()
@@ -118,13 +132,13 @@ class ProtocolClient(QObject):
         if request is None:
             return
         self._pending = None
+        self.response_synchronized = False
         message = f"命令响应超时: {request.command}"
         self._remove_key(request)
-        self._finish_with_error(request, message)
+        self._report_request_error(request, message)
         self._pump()
 
-    def _finish_with_error(self, request: _Request, message: str) -> None:
-        self._remove_key(request)
+    def _report_request_error(self, request: _Request, message: str) -> None:
         if request.errback is not None:
             request.errback(message)
         else:

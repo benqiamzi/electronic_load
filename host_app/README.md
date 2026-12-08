@@ -1,9 +1,9 @@
-# STM32F411 电子负载上位机
+# 电子负载与USB-PD综合测试平台
 
 基于 PySide6、Qt Serial Port 和 pyqtgraph 的桌面上位机，直接兼容本仓库
 固件当前的 USB CDC ASCII 命令协议。
 
-从「设置 → 关于」查看运行中的软件名称和版本，从「设置 → 使用帮助」查看两个工作区的操作流程。
+从「设置 → 关于」查看运行中的软件名称和版本，从「设置 → 使用帮助」查看各工作区的操作流程。
 
 ## 已实现功能
 
@@ -11,7 +11,7 @@
 - 使用 `*IDN?` 完成设备身份校验，避免误连普通串口。
 - 10 Hz 查询电压、电流、功率和左右散热器温度。
 - 查询运行状态、锁存故障、恒流设定值和负载输入状态。
-- 设置 0～2.5 A 总恒流值，支持 A 路、B 路或 A+B 双路输出；双路模式将总电流均分。
+- 单路总恒流范围为 0～2.5 A。固件 0.3.8 起，A+B 双路总恒流范围为 0～6 A，两路均分设定值。
   固件 0.3.6 保留线性 DAC 环路，快速电流 AWD 仅作 2.6 A 安全切除；
   需要硬件栅极钳位（2N7002 跨 C3）才能消除使能尖峰。
 - 安全切换环路时先关闭负载、确认 OFF、将双路 DAC 归零，再切换模式；切换后保持 OFF。
@@ -24,7 +24,8 @@
   “应用电流”恢复自动控制，关闭负载则归零。
 - 「保护 → 设置保护阈值」读取并修改设备的过压、过流、过功率和过温阈值，
   支持恢复默认值。需要固件 0.3.7 或更新版本，关闭负载后才可修改。
-  当前未安装温度传感器的板卡只显示过温阈值。阈值由 MCU 执行，断电后恢复默认。
+  固件 0.3.8 的软件过流和过功率默认值为 6.50 A 和 110 W。阈值由 MCU 执行，断电后恢复默认。
+  当前未安装温度传感器的板卡只显示过温阈值。
 - 常规设置命令后读取 `SYST:ERR?`，再读回实际值。保护命令直接返回设备确认的阈值。
 - 实时电气参数和温度曲线，默认显示最近 60 秒。
 - “曲线工具”下拉菜单控制 CSV 曲线数据记录和曲线清空，并提供可滚动的原始通信日志。
@@ -81,7 +82,7 @@ electronic-load-host
 5. 从「曲线工具」开始测量 CSV 记录，或在「通信日志」点击「保存日志…」将当前显示的串口收发记录保存为 UTF-8 文本。
 6. 异常时点击「紧急关闭」向设备发送 `INP OFF`。需要物理急停时使用台架的急停装置。
 
-程序连接或退出时不会自动改变电子负载输出状态，避免意外改变正在运行的测试。
+连接时保留设备当前的输入状态。点击「断开」或正常退出上位机时，程序先发送 `INP OFF`，确认本次 `INP?` 读回为 `0` 后再关闭串口。读回超时、失去同步或输入仍开启时，程序会提示并保留连接。需要拔下电子负载的 USB 线时，请先确认输入已经关闭。
 
 ## USB PD 测试工作区
 
@@ -108,12 +109,74 @@ electronic-load-host
 - [工作区界面和操作规则](docs/phase3/P3_WORKSPACE_DESIGN.md)
 - [第三阶段验收报告](docs/phase3/DRPD_第三阶段验收报告.md)
 
+## 综合测试工作区
+
+1. 在电子负载和 USB PD 测试工作区分别连接设备，再切到「综合测试」。可填写会话名，点击「开始记录」。综合页会启用本次会话的 DRPD 捕获，并等待设备读回确认。
+2. 联合波形显示两台设备的测量和 PD 事件。可显隐曲线、缩放或点选报文。电子负载的电流设定与输入开关继续从原工作区操作。
+3. 点击「结束记录」。系统先等最后一批 DRPD 报文确认和排空，再关闭写入队列并保存会话。
+4. 从「历史会话」打开回放，使用播放、暂停和时间滑块定位，选中报文后可查看原始帧。完成的会话可导出为 `.itest-session`，也可在独立工作目录导入和离线回放。
+
+会话保存在应用本地数据目录的 `integrated-tests.sqlite3`。报文与采样以相对主机单调时间对齐，保留 UTC、设备原始时间和原始测量值。断线、写入失败或退出未完成的会话会在历史中显示失败原因及已保存的数据。
+
+在 `host_app` 下独立校验会话包。校验工具在临时库中复核文件摘要、记录序号、DRPD 原始帧引用和排空证据。
+
+```powershell
+python tests/check_integrated_session.py "<会话文件.itest-session>"
+```
+
+[综合会话格式及数据库恢复](docs/phase6/P6_INTEGRATED_SESSION_FORMAT.md) · [第二阶段验收记录](docs/phase6/P6_INTEGRATED_TEST_ACCEPTANCE.md)
+
+### 自动测试
+
+连接两台设备，将 DRPD 置于 SINK 并建立固定 5 V 合约。在「综合测试 → 自动测试」选择「固定 5 V 空载」、「固定 5 V / 100 mA」或导入 JSON 方案，确认电子负载输入关闭后点击「确认台架并开始」。窗口显示预检、当前步骤和关断结果。「停止测试」会先确认输入关闭和待机电流，再处理本轮捕获。
+
+报告位于综合 SQLite 库同级的 `automation_reports/<运行 ID>/`，包含 Markdown 和 JSON。完整采集附带可在综合历史中导入的 `.itest-session`。 [方案格式和历史报告重生成](docs/phase7/P7_AUTOMATION_FORMAT.md)
+
+低功率实机带载要求电子负载固件 0.3.10 或更高版本，并读回板端看门狗配置。带载限于固定 5 V、50–100 mA，每次最多 6 秒，由电子负载判定实际电流，DRPD 同步核对 VBUS。当前台架的温度采样和过温保护未纳入该验证。在 `host_app` 下运行以下命令，可验证电子负载的失联关断与 DTR 关断，再执行三轮固定 5 V / 100 mA 测试。
+
+```powershell
+python tests/automation_dual_hardware.py COM19 COM15 ../tmp/fixed-5v-cc-bench --fixed-5v-cc
+```
+
+「SPR 空载逐档」从固定 5 V 开始，关闭 DRPD 固件中可持久保存的 EPR 进入选项，读回并核对源能力，再依次请求不超过 20 V 的 Fixed PDO 和 PPS 低、中、高三个电压点。每点核对本次 Request、Accept、PS_RDY、合约读回和双机 VBUS。电子负载全程关闭，完成后恢复固定 5 V。当前源端未通告的类型不生成测试点。可从 `host_app` 调用同一验收流程。
+
+```powershell
+python tests/automation_dual_hardware.py COM19 COM15 ../tmp/spr-no-load --spr
+```
+
+「SPR 5 V 分级带载」在逐档协商的基础上，对符合台架范围的 5 V Fixed 或 PPS 点执行 50 mA 和 100 mA 验证。电子负载固件须为 0.3.10 或以上。带载前重新核对 PD 合约、两路 VBUS 及待机电流。每点单独关断，等两台设备都读回关断后的待机样本后再继续。其余电压仅核对协商和空载 VBUS。报告分别给出测试执行结果与电气覆盖，5 V 低功率覆盖标记为 `LIMITED`。
+
+```powershell
+python tests/automation_dual_hardware.py COM19 COM15 ../tmp/spr-5v-cc --spr-cc
+```
+
+自动报告缺少关断读回或关键证据时标记为 `INCOMPLETE`。应用异常退出后若 DRPD 仍在捕获，在 USB PD 测试工作区点击「停止捕获」，排空后可开始新会话。
+
 ## 测试
 
 协议解析和 CSV 记录测试不需要连接硬件：
 
 ```powershell
 python -m unittest discover -s tests -v
+```
+
+### 双机联调验收
+
+在 `host_app` 下运行以下命令。带载异常测试只在固定 5 V 低功率条件下进行，依次验证人工停止和两路主机 CDC 串口分别关闭，并在同一进程验证恢复后的新会话。长采使用固定 5 V 空载，采集结束后核对原始捕获、会话包和历史回放。
+
+```powershell
+python tests/p12_loaded_recovery.py COM19 COM15 ../tmp/p12-recovery
+python tests/integrated_dual_hardware.py COM19 COM15 ../tmp/p12-long-5v --long-acceptance --seconds 600
+python tests/p8_long_session.py ../tmp/p12-long-5v --output ../tmp/p12-long-5v/verification.json
+```
+
+COM15 台架上的 Pico 2 W DRPD 复刻板使用 Release 固件。重建时用 `-DPICO_BOARD=pico2_w -DDRPD_DUT_CC1_SELECT_LEVEL=0 -DDRPD_CUSTOM_VBUS_CALIBRATION=ON -DPICO_FLASH_SIZE_BYTES=2097152` 复用板级配置。更新应用时保留闪存底部的引导程序和末尾的校准数据。
+
+排查 USB PD 复位时，先确认固定 5 V、EPR 关闭及电子负载输入关闭，再在 `host_app` 运行以下对照。第二条命令每 2 秒发起一次 `Get_Source_Cap`，当前 DRPD 固件收到源能力后会重新请求合约。检查两组原始捕获中的 `Hard Reset` 和协商报文。
+
+```powershell
+python tests/drpd_long_capture.py COM15 ../tmp/pd-reset-passive --seconds 45
+python tests/drpd_long_capture.py COM15 ../tmp/pd-reset-active --seconds 90 --inquiry-interval 2
 ```
 
 ## DRPD 第一阶段

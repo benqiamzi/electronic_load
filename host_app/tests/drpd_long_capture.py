@@ -33,7 +33,7 @@ def add_record(digest, record):
     digest.update(payload)
 
 
-def peak_working_set():
+def process_memory():
     if sys.platform != "win32":
         return None
     from ctypes import wintypes
@@ -53,7 +53,14 @@ def peak_working_set():
     current.restype = wintypes.HANDLE
     info = ctypes.windll.psapi.GetProcessMemoryInfo
     info.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD)
-    return counters.peak_working_set if info(current(), ctypes.byref(counters), counters.size) else None
+    if info(current(), ctypes.byref(counters), counters.size):
+        return {"working_set_bytes": counters.working_set, "peak_working_set_bytes": counters.peak_working_set}
+    return None
+
+
+def peak_working_set():
+    memory = process_memory()
+    return memory["peak_working_set_bytes"] if memory else None
 
 
 def verify(workspace, port, output, seconds, inquiry_interval):

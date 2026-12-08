@@ -1,9 +1,9 @@
 import csv
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
-from time import perf_counter_ns
+from time import monotonic_ns, perf_counter_ns
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
@@ -64,6 +64,11 @@ class DeviceState:
     epr_observed: bool = False
     epr_pdo_count: int = 0
     metrics: CaptureMetrics = CaptureMetrics()
+    capture_session_id: str = ""
+    capture_drained: bool = False
+    capture_owner: str = ""
+    recovered_capture_session_id: str = ""
+    capture_recovery_pending: bool = False
 
     @property
     def can_switch_role(self) -> bool:
@@ -87,6 +92,7 @@ class CaptureService(QObject):
     history_error = Signal(str)
     session_sample = Signal(str, object)
     stream_changed = Signal(str)
+    automation_reply = Signal(str, object, str)
 
     def __init__(self, journal_path: Path, device_factory=DrpdDevice, log_path: Path | None = None) -> None:
         super().__init__()
@@ -112,12 +118,16 @@ class CaptureService(QObject):
         self._waiting = None
         self._disconnecting = False
         self._closing = False
+        self._automation_guard = False
+        self._interrupted_capture = None
+        self._recovering_capture = False
         self._disk_failed = False
         self.telemetry = TelemetryService(
             self._protocol,
             lambda: self._state.connection == "connected" and self._state.capture in ("idle", "running")
             and not self._state.role_changing and self._waiting is None,
             self,
+            can_write=lambda: not self._automation_guard,
         )
         self.telemetry.sampled.connect(self._sample)
         self.telemetry.changed.connect(self._telemetry_status)
@@ -149,7 +159,7 @@ class CaptureService(QObject):
             return
         self._publish(connection="connecting", port=port, error="", identity="", firmware="", sink_state="",
                       cycle_ns=None, queue=None, device_capture=None, last_communication="", epr_config="",
-                      firmware_epr_count=None)
+                      firmware_epr_count=None, recovered_capture_session_id="", capture_recovery_pending=False)
         if not self._transport.open(port):
             self._publish(connection="error", port="")
             return
@@ -171,7 +181,19 @@ class CaptureService(QObject):
         if value not in ("ON", "OFF"):
             self._connection_error(f"DRPD 返回了未知捕获开关状态：{value}")
             return
-        self._publish(connection="connected", last_communication=self._now(), device_capture=value == "ON")
+        interrupted = self._interrupted_capture
+        self._recovering_capture = bool(interrupted and interrupted[:2] == (self._state.identity, self._session_id)
+                                        and self._journal is not None)
+        if self._recovering_capture:
+            self._publish(connection="connected", last_communication=self._now(), device_capture=value == "ON",
+                          capture="stopping", capture_session_id=self._session_id, capture_owner=interrupted[2],
+                          capture_recovery_pending=True)
+            if value == "ON":
+                self._set_capture(False, self._capture_off)
+            else:
+                self._capture_off()
+        else:
+            self._publish(connection="connected", last_communication=self._now(), device_capture=value == "ON")
         self.refresh_status()
         self.telemetry.activate(self._state.firmware)
 
@@ -221,6 +243,9 @@ class CaptureService(QObject):
 
     @Slot(str)
     def set_bus_role(self, target: str) -> None:
+        if self._automation_guard:
+            self._error("自动测试正在使用 DRPD")
+            return
         state = self._state
         if (target not in ("OBSERVER", "SINK") or target == state.role or not state.can_switch_role
                 or self.sink_capabilities.requesting):
@@ -261,11 +286,14 @@ class CaptureService(QObject):
 
     @Slot()
     def read_sink_capabilities(self) -> None:
-        if self._can_control_sink():
+        if not self._automation_guard and self._can_control_sink():
             self.sink_capabilities.refresh()
 
     @Slot(object)
     def request_sink_pdo(self, request: SinkRequest) -> None:
+        if self._automation_guard:
+            self._error("自动测试期间禁止切换 PDO")
+            return
         if self._can_control_sink() and not self._state.inquiry_busy:
             session = self._session_id if self._state.capture == "running" else ""
             self.sink_capabilities.request(request, session)
@@ -281,23 +309,140 @@ class CaptureService(QObject):
 
     @Slot(object)
     def send_source_inquiry(self, request: InquiryRequest) -> None:
+        if self._automation_guard:
+            self._error("自动测试正在核对源端响应")
+            return
         if self._state.can_inquire_source and not self.sink_capabilities.requesting:
             session = self._session_id if self._state.capture == "running" else ""
             self.source_inquiry.send(request, session)
 
+    @Slot(bool)
+    def set_automation_guard(self, active: bool) -> None:
+        self._automation_guard = active
+
+    @Slot(str, str)
+    def automation_query(self, token: str, action: str) -> None:
+        def failed(message):
+            self.automation_reply.emit(token, None, str(message))
+
+        if action == "cancel_spr" and self._automation_guard:
+            self.sink_capabilities.clear()
+        elif not self._automation_guard or not self._state.can_inquire_source or self.sink_capabilities.requesting:
+            failed("DRPD SINK 未就绪或已有控制请求")
+        elif action == "prepare_spr":
+            def readback(state):
+                if state != "OFF":
+                    failed("DRPD 未确认禁止进入 EPR")
+                    return
+                self._publish(epr_config=state)
+                self.automation_reply.emit(token, {"epr_entry": state}, "")
+
+            def checked_error(line):
+                if line.startswith("0,"):
+                    self._protocol.query_text("SINK:EPR:EN?", readback, errback=failed)
+                else:
+                    failed(f"DRPD 禁止 EPR 失败 · {line}")
+
+            def current_policy(state):
+                if state == "OFF":
+                    readback(state)
+                elif state == "ON":
+                    self._protocol.command("SINK:EPR:EN OFF", errback=failed, callback=lambda: self._protocol.query_text(
+                        "SYST:ERR?", checked_error, errback=failed))
+                else:
+                    failed(f"DRPD EPR 配置无效 · {state}")
+
+            self._protocol.query_text("SINK:EPR:EN?", current_policy, errback=failed)
+        elif action == "read_spr_pdos" and self._state.capture == "running":
+            def received(snapshot):
+                if snapshot.error:
+                    failed(snapshot.error)
+                else:
+                    self.automation_reply.emit(token, snapshot.pdos, "")
+
+            self.sink_capabilities.refresh(received, allow_unknown=True)
+        elif action in ("read_contract", "read_contract_before_enable"):
+            ready_deadline_ns = monotonic_ns() + 1_000_000_000
+
+            def read_state():
+                if not self._automation_guard or not self._state.can_inquire_source or self.sink_capabilities.requesting:
+                    failed("DRPD SINK 未就绪或已有控制请求")
+                    return
+                self._protocol.query_text("SINK:STATUS?", ready, errback=failed)
+
+            def ready(status):
+                if status != "PE_SNK_READY":
+                    if (action == "read_contract_before_enable" and monotonic_ns() < ready_deadline_ns
+                            and status in ("PE_SNK_SELECT_CAPABILITY", "PE_SNK_TRANSITION_SINK", "PE_SNK_GET_PPS_STATUS")):
+                        QTimer.singleShot(50, self, read_state)
+                    else:
+                        failed(f"DRPD 当前供电状态为 {status}")
+                    return
+                self.sink_capabilities.read_contract(
+                    lambda kind, mv, ma: self.automation_reply.emit(token, {"kind": kind, "voltage_v": mv / 1000,
+                                                                           "current_a": ma / 1000}, ""), failed)
+
+            read_state()
+        elif action == "source_capabilities" and self._state.capture == "running" and not self.source_inquiry.busy:
+            self.source_inquiry.send(InquiryRequest("GET_SOURCE_CAP"), self._session_id,
+                                     lambda result: self.automation_reply.emit(token, result, ""))
+        else:
+            failed("DRPD 当前无法执行此测试查询")
+
+    @Slot(str, object)
+    def automation_spr_request(self, token: str, request: SinkRequest) -> None:
+        def failed(message):
+            self.automation_reply.emit(token, None, str(message))
+
+        if (not self._automation_guard or not self._state.can_inquire_source or self._state.capture != "running"
+                or not self._state.capture_owner or self._state.epr_config != "OFF"
+                or request.pdo.kind not in ("FIXED", "SPR_PPS") or request.voltage_mv > 20_000):
+            failed("自动请求要求 SPR、活动捕获和不超过 20 V 的 Fixed 或 PPS 档位")
+            return
+
+        def completed(snapshot):
+            attempt = snapshot.attempt
+            if attempt is None:
+                failed(snapshot.request_message)
+                return
+            result = {"verified": attempt.verified, "status": snapshot.request_status, "message": attempt.result,
+                      "capture_id": attempt.capture_session, "frames": attempt.frames,
+                      "voltage_mv": snapshot.negotiated_mv, "current_ma": snapshot.negotiated_ma}
+            self.automation_reply.emit(token, result, "" if attempt.verified else attempt.result)
+
+        self.sink_capabilities.request(request, self._session_id, completed=completed)
+
     @Slot()
-    def start(self) -> None:
+    @Slot(str)
+    def start(self, owner: str = "") -> None:
+        if self._automation_guard and not owner:
+            self._error("自动测试正在使用 DRPD 捕获")
+            return
+        if self._state.capture_recovery_pending:
+            self._error("旧捕获尚未确认排空，请重新连接 DRPD")
+            return
         if (self._state.connection != "connected" or self._state.capture != "idle"
                 or self._state.role_changing or self._closing):
             return
+        if self._state.device_capture is True or (owner and self._state.device_capture is not False):
+            return
+        if not self._open_capture_segment():
+            return
+        self._publish(capture="starting", capture_session_id=self._session_id, capture_drained=False, capture_owner=owner,
+                      recovered_capture_session_id="", error="", peak_queue=0, epr_observed=False, epr_pdo_count=0)
+        self._set_capture(True, self._started)
+
+    def _open_capture_segment(self, *, recovered=False) -> bool:
         if self._disk_failed:
             self._error("捕获文件写入失败。请保存可读部分并清空本次捕获后重试。")
-            return
+            return False
         session_id = uuid4().hex
         metadata = {
             "session_id": session_id, "firmware_version": self._state.firmware, "port": self._state.port,
             "device_identity": self._state.identity, "provenance": "real", "capture_cycle_ns": self._state.cycle_ns,
         }
+        if recovered:
+            metadata["recovered_without_owner"] = True
         try:
             if self._journal is None:
                 self._journal = CaptureJournal(self._path, metadata)
@@ -308,15 +453,14 @@ class CaptureService(QObject):
             self._disk_failed = True
             self._metrics = replace(self._metrics, journal_errors=self._metrics.journal_errors + 1)
             self._error(f"无法写入捕获文件：{exc}")
-            return
+            return False
         self._session_id, self._session_index = session_id, 0
         self._last_sample_us = None
         self._indexing = self._log_path is not None
         if self._indexing:
             self._index(lambda db: db.start(session_id, metadata))
         self._analysis.reset()
-        self._publish(capture="starting", error="", peak_queue=0, epr_observed=False, epr_pdo_count=0)
-        self._set_capture(True, self._started)
+        return True
 
     def _set_capture(self, enabled: bool, complete) -> None:
         setting = "ON" if enabled else "OFF"
@@ -342,11 +486,25 @@ class CaptureService(QObject):
 
     @Slot()
     def stop(self) -> None:
-        if self._state.capture not in ("running", "starting"):
+        state = self._state
+        if (state.capture == "idle" and state.connection == "connected" and state.device_capture is True
+                and not state.capture_recovery_pending and not state.role_changing and not self._automation_guard):
+            if not self._open_capture_segment(recovered=True):
+                return
+            self._recovering_capture = True
+            self._publish(capture="stopping", capture_session_id=self._session_id, capture_owner="",
+                          capture_drained=False, capture_recovery_pending=True,
+                          recovered_capture_session_id="", error="", peak_queue=0)
+        elif state.capture not in ("running", "starting"):
             return
         self._timer.stop()
         self._publish(capture="stopping")
         self._set_capture(False, self._capture_off)
+
+    @Slot(str)
+    def stop_owned(self, owner: str) -> None:
+        if owner and owner == self._state.capture_owner:
+            self.stop()
 
     def _capture_off(self) -> None:
         if self._disk_failed:
@@ -356,13 +514,18 @@ class CaptureService(QObject):
         self._timer.start()
         self._poll()
 
-    def _stopped(self) -> None:
+    def _stopped(self, *, drained: bool = False) -> None:
         self._timer.stop()
         self.stop_stream()
         self._index(lambda db: db.finish(self._session_id))
         logging.getLogger(__name__).info("Capture stopped. Device queue peak %d; firmware drop count unavailable",
                                          self._state.peak_queue)
-        self._publish(capture="idle", waiting_for_ui=False)
+        recovered = self._session_id if self._recovering_capture and drained else ""
+        if recovered:
+            self._interrupted_capture = None
+        self._recovering_capture = False
+        self._publish(capture="idle", capture_drained=drained, waiting_for_ui=False, recovered_capture_session_id=recovered,
+                      capture_recovery_pending=self._state.capture_recovery_pending and not drained)
         if self._disconnecting:
             self._transport.close()
 
@@ -384,12 +547,14 @@ class CaptureService(QObject):
 
     @Slot(object)
     def _receive(self, record) -> None:
+        received = monotonic_ns()
+        received_at = datetime.now(timezone.utc)
         started = perf_counter_ns()
         self._session_index += 1
         event = self._analysis.consume(self._metrics.received + 1, record, "real",
                                        self._session_id, self._session_index)
         duration = perf_counter_ns() - started
-        self._batch.append(event)
+        self._batch.append(replace(event, received_monotonic_ns=received, received_at=received_at))
         self._metrics = replace(
             self._metrics,
             received=event.index,
@@ -449,8 +614,13 @@ class CaptureService(QObject):
     @Slot(int)
     def _drain_finished(self, count: int) -> None:
         self._deliver()
-        if (not count or self._disk_failed) and self._state.capture == "draining":
+        if self._state.capture != "draining":
+            return
+        if self._disk_failed:
             self._stopped()
+        elif count == 0 and self._state.queue == 0 and self._waiting is None:
+            # Poll again after acknowledgement if delivery queued a final batch.
+            self._stopped(drained=True)
 
     @Slot(int)
     def acknowledge(self, token: int) -> None:
@@ -479,11 +649,13 @@ class CaptureService(QObject):
             return
         self._close_journal()
         self._disk_failed = False
+        self._interrupted_capture = None
         self._metrics = CaptureMetrics()
         self._waiting = None
         self._analysis.reset()
         self._publish(count=0, crc_errors=0, diagnostic_count=0, peak_queue=0, epr_observed=False, epr_pdo_count=0,
-                      waiting_for_ui=False, error="")
+                      capture_session_id="", capture_drained=False, capture_owner="", waiting_for_ui=False,
+                      recovered_capture_session_id="", capture_recovery_pending=False, error="")
         self.capture_cleared.emit()
 
     @Slot()
@@ -531,6 +703,9 @@ class CaptureService(QObject):
         self.sink_capabilities.clear()
         self.source_inquiry.clear()
         before = self._state.connection
+        if self._state.capture != "idle" and not self._closing:
+            self._interrupted_capture = (self._state.identity, self._session_id, self._state.capture_owner)
+        self._recovering_capture = False
         self._deliver()
         self.stop_stream()
         if self._state.capture != "idle":
@@ -544,6 +719,8 @@ class CaptureService(QObject):
         self._analysis.reset()
         self._publish(connection="disconnected" if expected and before != "error" else "error",
                       port="", capture="idle", device_capture=None, queue=None, waiting_for_ui=False, sink_state="",
+                      capture_session_id="", capture_drained=False, capture_owner="",
+                      recovered_capture_session_id="", capture_recovery_pending=False,
                       identity="", firmware="", role="", attach="", role_changing=False,
                       cycle_ns=None, epr_config="", firmware_epr_count=None,
                       epr_observed=False, epr_pdo_count=0)

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "name": "固定 5 V 空载验证",
+  "mode": "no_load",
+  "devices": {"load_model": "EL-F411", "drpd_model": "Dr.PD"},
+  "contract": {"voltage_v": 5, "minimum_current_a": 0.5},
+  "limits": {"voltage_v": 5.5, "current_a": 0.1, "power_w": 0.5, "off_current_a": 0.05, "max_on_s": 0, "max_age_s": 2.5},
+  "steps": [
+    {"id": "contract", "action": "read_contract", "timeout_s": 8, "parameters": {}},
+    {"id": "pd", "action": "source_capabilities", "timeout_s": 10, "parameters": {}},
+    {"id": "idle", "action": "measure", "timeout_s": 10, "parameters": {"window_s": 1.5, "samples": 3, "voltage_tolerance_v": 0.25, "current_tolerance_a": 0.05}}
+  ]
+}

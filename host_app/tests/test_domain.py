@@ -58,6 +58,9 @@ class DomainParsingTests(unittest.TestCase):
 
     def test_format_current_command(self) -> None:
         self.assertEqual(format_current_command(1.2), "SOUR:CURR 1.2000")
+        self.assertEqual(format_current_command(6.0, maximum_a=6.0), "SOUR:CURR 6.0000")
+        with self.assertRaises(ValueError):
+            format_current_command(6.001, maximum_a=6.0)
         with self.assertRaises(ValueError):
             format_current_command(2.6)
         with self.assertRaises(ValueError):

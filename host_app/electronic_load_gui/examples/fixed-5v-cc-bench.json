@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "name": "固定 5 V / 100 mA 低功率台架验证",
+  "mode": "cc",
+  "devices": {"load_model": "EL-F411", "drpd_model": "Dr.PD"},
+  "contract": {"voltage_v": 5, "minimum_current_a": 0.5},
+  "limits": {"voltage_v": 5.5, "current_a": 0.2, "power_w": 1, "off_current_a": 0.05, "max_on_s": 6, "max_age_s": 1.5},
+  "steps": [
+    {"id": "contract", "action": "read_contract", "timeout_s": 8, "parameters": {}},
+    {"id": "pd", "action": "source_capabilities", "timeout_s": 10, "parameters": {}},
+    {"id": "current", "action": "set_current", "timeout_s": 2, "parameters": {"amps": 0.1}},
+    {"id": "on", "action": "set_input", "timeout_s": 2, "parameters": {"enabled": true}},
+    {"id": "steady", "action": "measure", "timeout_s": 5, "parameters": {"window_s": 1, "samples": 3, "voltage_tolerance_v": 0.3, "current_tolerance_a": 0.04}},
+    {"id": "off", "action": "set_input", "timeout_s": 3, "parameters": {"enabled": false}}
+  ]
+}

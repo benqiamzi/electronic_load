@@ -12,8 +12,8 @@ class _WorkspaceOption(QPushButton):
 
 class WorkspaceSelector(QToolButton):
     selected = Signal(int)
-    NAMES = ("电子负载", "USB PD 测试")
-    DESCRIPTIONS = ("实时测量、负载控制与曲线记录", "DRPD 捕获、协议分析与离线回放")
+    NAMES = ("电子负载", "USB PD 测试", "综合测试")
+    DESCRIPTIONS = ("实时测量、负载控制与曲线记录", "DRPD 捕获、协议分析与离线回放", "双设备会话、联合波形与历史回放")
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -25,7 +25,9 @@ class WorkspaceSelector(QToolButton):
         self.setMenu(self._menu)
         self._items = []
         self._check = self.style().standardIcon(QStyle.StandardPixmap.SP_DialogApplyButton).pixmap(16, 16)
-        for index, standard in enumerate((QStyle.StandardPixmap.SP_DriveHDIcon, QStyle.StandardPixmap.SP_ComputerIcon)):
+        icons = (QStyle.StandardPixmap.SP_DriveHDIcon, QStyle.StandardPixmap.SP_ComputerIcon,
+                 QStyle.StandardPixmap.SP_FileDialogDetailedView)
+        for index, standard in enumerate(icons):
             icon = self.style().standardIcon(standard)
             button = _WorkspaceOption()
             button.setProperty("role", "workspaceOption")

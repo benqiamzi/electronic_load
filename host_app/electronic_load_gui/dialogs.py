@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .domain import DacVoltages, PROTECTION_RANGES, ProtectionThresholds
+from .domain import DacVoltages, LEGACY_PROTECTION_RANGES, ProtectionRanges, ProtectionThresholds
 from .theme import PLACEHOLDER, set_tone
 
 
@@ -43,11 +43,11 @@ class ProtectionDialog(QDialog):
         self.spins: list[QDoubleSpinBox] = []
         fields = (
             ("过压保护", " V", 0.1),
-            ("过流保护", " A", 0.01),
+            ("软件过流保护", " A", 0.01),
             ("过功率保护", " W", 1.0),
             ("过温保护", " °C", 1.0),
         )
-        for (label, unit, step), (low, high) in zip(fields, PROTECTION_RANGES):
+        for (label, unit, step), (low, high) in zip(fields, LEGACY_PROTECTION_RANGES):
             spin = QDoubleSpinBox()
             spin.setDecimals(3)
             spin.setRange(low, high)
@@ -89,9 +89,11 @@ class ProtectionDialog(QDialog):
         self.restore_button.clicked.connect(self._restore)
         self._update_controls()
 
-    def set_context(self, *, connected: bool, supported: bool) -> None:
+    def set_context(self, *, connected: bool, supported: bool, ranges: ProtectionRanges) -> None:
         self._connected = connected
         self._supported = supported
+        for spin, (low, high) in zip(self.spins, ranges):
+            spin.setRange(low, high)
         self._input_enabled = None
         self._busy = False
         self._error = ""
@@ -323,7 +325,7 @@ class DacControlDialog(QDialog):
             tone = "warning"
         elif input_enabled:
             message = (
-                f"带载 DAC 模式：{self._mode}。A+B 电压合计不超过 0.5 V；"
+                f"带载 DAC 模式：{self._mode}。A+B 电压合计受固件总电流上限约束；"
                 "写入后保持手动设定，应用电流可恢复自动控制，关闭负载会归零。"
             )
             tone = "warning"

@@ -120,6 +120,7 @@ class LogService:
 
     def add_sample(self, session, sample):
         data = asdict(sample)
+        data.pop("received_monotonic_ns")
         data["received_at"] = sample.received_at.isoformat()
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO samples VALUES (?, ?, ?, ?, ?, ?)", self._sample_row(session, data))

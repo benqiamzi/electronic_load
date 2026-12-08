@@ -1,4 +1,4 @@
-"""STM32F411 electronic-load desktop application."""
+"""Electronic load and USB-PD testing desktop application."""
 
-APP_NAME = "STM32F411 电子负载上位机"
-__version__ = "0.3.1"
+APP_NAME = "电子负载与USB-PD综合测试平台"
+__version__ = "0.0.1"

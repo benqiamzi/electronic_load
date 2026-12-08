@@ -1,7 +1,7 @@
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from math import isclose, isfinite
-from time import monotonic
+from time import monotonic, monotonic_ns
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
@@ -38,19 +38,23 @@ class AnalogSample:
     elapsed_us: int
     charge_mah: int
     energy_mwh: int
+    received_monotonic_ns: int | None = field(default=None, compare=False)
 
     @classmethod
     def parse(cls, line: str) -> "AnalogSample":
+        received = monotonic_ns()
+        received_at = datetime.now(timezone.utc)
         fields = line.split(",")
         if len(fields) != 13:
             raise ValueError("MEAS:ALL? 应返回 13 列")
         return cls(
             unsigned(fields[0], 64),
-            datetime.now(timezone.utc),
+            received_at,
             *(number(value) for value in fields[1:10]),
             unsigned(fields[10], 64),
             unsigned(fields[11], 32),
             unsigned(fields[12], 32),
+            received,
         )
 
 
@@ -115,10 +119,11 @@ class TelemetryService(QObject):
     changed = Signal(object)
     sampled = Signal(object)
 
-    def __init__(self, protocol, can_poll, parent=None):
+    def __init__(self, protocol, can_poll, parent=None, *, can_write=lambda: True):
         super().__init__(parent)
         self._protocol = protocol
         self._can_poll = can_poll
+        self._can_write = can_write
         self._state = TelemetryState()
         self._generation = 0
         self._sample_due = 0.0
@@ -244,6 +249,9 @@ class TelemetryService(QObject):
         self._write_and_read("BUS:VBUS:RESET", "BUS:VBUS:STAT?", confirm)
 
     def _write_and_read(self, command, query, confirm):
+        if not self._can_write():
+            self._publish(message="自动测试进行中，设备设置已锁定")
+            return
         if not self._state.available or self._state.busy or not self._can_poll():
             return
         generation = self._generation

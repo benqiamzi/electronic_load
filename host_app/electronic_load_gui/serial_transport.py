@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import QIODeviceBase, QObject, Signal, Slot
+from PySide6.QtCore import QIODeviceBase, QObject, QSignalBlocker, Signal, Slot
 from PySide6.QtSerialPort import QSerialPort, QSerialPortInfo
 
 
@@ -82,13 +82,23 @@ class SerialTransport(QObject):
         if not self._serial.open(QIODeviceBase.OpenModeFlag.ReadWrite):
             self.error_occurred.emit(f"无法打开 {port_name}: {self._serial.errorString()}")
             return False
+        if not self._serial.clear():
+            self.error_occurred.emit(f"无法清理 {port_name} 的串口缓冲区: {self._serial.errorString()}")
+            self.close()
+            return False
+        if not self._serial.setDataTerminalReady(True):
+            self.error_occurred.emit(f"无法打开 {port_name} 的 CDC 会话: {self._serial.errorString()}")
+            self.close()
+            return False
         self.opened.emit(port_name)
         return True
 
     def close(self) -> None:
         was_open = self.is_open
         if was_open:
-            self._serial.close()
+            with QSignalBlocker(self._serial):
+                self._serial.setDataTerminalReady(False)
+                self._serial.close()
         self._rx_buffer.clear()
         if was_open:
             self.closed.emit()
@@ -104,14 +114,16 @@ class SerialTransport(QObject):
             self.error_occurred.emit("设备命令只能包含 ASCII 字符")
             return False
         written = self._serial.write(payload)
-        if written < 0:
-            self.error_occurred.emit(f"串口写入失败: {self._serial.errorString()}")
+        if written != len(payload):
+            self.error_occurred.emit(f"串口写入不完整: {self._serial.errorString()}")
             return False
         self.traffic.emit("TX", normalized)
         return True
 
     @Slot()
     def _read_available(self) -> None:
+        if not self.is_open:
+            return
         self._rx_buffer.extend(bytes(self._serial.readAll()))
         start = 0
         index = 0

@@ -737,9 +737,12 @@ class UsbPdWorkspace(QWidget):
         self.port_combo.setEnabled(not connected and not busy)
         self.status_button.setEnabled(connected and not state.role_changing)
         self._sync_mode(state)
-        self.go.setEnabled(connected and not active and not state.role_changing and not self._history_restoring)
+        self.go.setEnabled(connected and not active and not state.role_changing and not self._history_restoring
+                           and state.device_capture is not True and not state.capture_recovery_pending)
         self.stream_button.setEnabled(connected)
-        self.halt.setEnabled(state.capture in ("running", "starting"))
+        orphaned_capture = (connected and not active and state.device_capture is True
+                            and not state.capture_recovery_pending and not state.role_changing)
+        self.halt.setEnabled(state.capture in ("running", "starting") or orphaned_capture)
         if self.halt.isEnabled():
             capture_text = self.halt.text()
         elif active:
@@ -1151,6 +1154,10 @@ class UsbPdWorkspace(QWidget):
     def busy(self) -> bool:
         return (self.device.state.capture != "idle" or self.device.state.count > self._saved_live_count
                 or self._replay.state == "playing" or self._exporting)
+
+    @property
+    def history_path(self) -> Path:
+        return self._log_path
 
     @property
     def running(self) -> bool:

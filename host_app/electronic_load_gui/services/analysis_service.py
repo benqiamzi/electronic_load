@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 import logging
 
 from ..devices.drpd.capture_record import CaptureRecord, FirmwareEvent
@@ -24,6 +25,8 @@ class AnalysisEvent:
     session_id: str = ""
     session_index: int = 0
     inquiry: InquiryReadback | None = None
+    received_monotonic_ns: int | None = field(default=None, compare=False)
+    received_at: datetime | None = field(default=None, compare=False)
 
     @classmethod
     def from_inquiry(cls, index: int, inquiry: InquiryReadback) -> "AnalysisEvent":

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "name": "SPR Fixed / PPS 空载协商",
+  "mode": "spr_no_load",
+  "devices": {"load_model": "EL-F411", "drpd_model": "Dr.PD"},
+  "contract": {"voltage_v": 5, "minimum_current_a": 0.1},
+  "limits": {"voltage_v": 21, "current_a": 0.05, "power_w": 1, "off_current_a": 0.05, "max_on_s": 0, "max_age_s": 2.5},
+  "steps": [
+    {"id": "initial", "action": "read_contract", "timeout_s": 8, "parameters": {}},
+    {"id": "source", "action": "source_capabilities", "timeout_s": 10, "parameters": {}},
+    {"id": "sweep", "action": "spr_sweep", "timeout_s": 120, "parameters": {"window_s": 0.5, "samples": 2, "voltage_tolerance_v": 0.7, "current_tolerance_a": 0.05}}
+  ]
+}

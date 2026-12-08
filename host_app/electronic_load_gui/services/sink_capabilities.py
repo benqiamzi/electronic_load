@@ -28,11 +28,14 @@ class SourcePDO:
     current_a: float | None = None
     power_w: float | None = None
     high_range_current_a: float | None = None
+    raw_response: str = ""
 
     @classmethod
-    def parse(cls, position: int, response: str) -> "SourcePDO":
+    def parse(cls, position: int, response: str, *, allow_unknown: bool = False) -> "SourcePDO":
         kind, *fields = response.removesuffix(",").split(",")
         length = {"FIXED": 2, "VARIABLE": 3, "BATTERY": 3, "SPR_PPS": 3, "SPR_AVS": 4, "EPR_AVS": 3}
+        if allow_unknown and kind not in length:
+            return cls(position, kind, 0, 0, raw_response=response)
         if len(fields) != length.get(kind):
             raise ValueError(f"PDO {position} 类型或字段不可用：{kind}")
         values = [number(field) for field in fields]
@@ -106,6 +109,7 @@ class SinkAttempt:
     sent: bool = False
     result: str = ""
     frames: tuple[tuple[str, int], ...] = ()
+    verified: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +128,7 @@ class SinkSnapshot:
 
 
 class SinkCapabilities(QObject):
-    """Read Source PDOs and verify manual Sink contracts through the SCPI queue."""
+    """Read Source PDOs and verify Sink contracts through the SCPI queue."""
 
     changed = Signal(object)
 
@@ -133,7 +137,8 @@ class SinkCapabilities(QObject):
         self._protocol = protocol
         self._generation = 0
         self._snapshot = SinkSnapshot()
-        self._trace_interrupted = False
+        self._trace_interrupted = ""
+        self._require_trace = False
 
     @property
     def requesting(self) -> bool:
@@ -148,10 +153,13 @@ class SinkCapabilities(QObject):
         self._protocol.cancel_queued(_REQUEST_WRITE_KEY)
         self._emit(SinkSnapshot())
 
-    def refresh(self):
+    def refresh(self, completed=None, *, allow_unknown=False):
         if self._snapshot.busy:
+            if completed:
+                completed(SinkSnapshot(error="正在处理另一个 PDO 操作"))
             return
         generation = self._generation
+        ready_deadline = monotonic() + 3.0
         self._emit(SinkSnapshot(busy=True, attempt=self._snapshot.attempt,
                                 request_message=self._snapshot.attempt.result if self._snapshot.attempt else ""))
         pdos = []
@@ -160,6 +168,8 @@ class SinkCapabilities(QObject):
         def finish(snapshot):
             if generation == self._generation:
                 self._emit(replace(snapshot, attempt=self._snapshot.attempt, request_message=self._snapshot.request_message))
+                if completed:
+                    completed(self._snapshot)
 
         def failed(error):
             finish(SinkSnapshot(error=str(error)))
@@ -181,7 +191,7 @@ class SinkCapabilities(QObject):
             index = len(pdos)
 
             def received(line):
-                pdos.append(SourcePDO.parse(index + 1, line))
+                pdos.append(SourcePDO.parse(index + 1, line, allow_unknown=allow_unknown))
                 read_pdo(count)
 
             query(f"SINK:PDO? {index}", received)
@@ -207,36 +217,53 @@ class SinkCapabilities(QObject):
 
         def ready(line):
             if line not in ("PE_SNK_READY", "PE_SNK_EPR_KEEPALIVE"):
-                failed(f"当前 Sink 状态：{line}")
+                if completed and monotonic() < ready_deadline and line in (
+                    "PE_SNK_STARTUP", "PE_SNK_DISCOVERY", "PE_SNK_WAIT_FOR_CAPABILITIES",
+                    "PE_SNK_SELECT_CAPABILITY", "PE_SNK_TRANSITION_SINK", "PE_SNK_GET_PPS_STATUS",
+                ):
+                    QTimer.singleShot(50, self, lambda: query("SINK:STATUS?", ready))
+                else:
+                    failed(f"当前 Sink 状态：{line}")
                 return
             query("SINK:PDO:COUNT?", counted)
 
         query("SINK:STATUS?", ready)
 
-    def request(self, request: SinkRequest, capture_session=""):
+    def request(self, request: SinkRequest, capture_session="", *, completed=None):
+        require_trace = completed is not None
         if self._snapshot.busy:
+            if completed:
+                completed(SinkSnapshot(request_message="正在处理另一个 PDO 操作"))
             return
         try:
+            if require_trace and not capture_session:
+                raise ValueError("自动请求需要活动的 PD 捕获会话")
             if request.pdo not in self._snapshot.pdos:
                 raise ValueError("请重新读取 Source PDO 并选择档位")
             request.validate()
         except ValueError as error:
             self._emit(replace(self._snapshot, request_message=str(error), attempt=None))
+            if completed:
+                completed(self._snapshot)
             return
 
         generation = self._generation
         parameters = request.parameters
         baseline = None
         deadline = 0.0
-        self._trace_interrupted = False
-        self._emit(replace(self._snapshot, busy=True, requesting=True, request_message="正在核对当前档位…",
+        ready_deadline = monotonic() + 1.0
+        self._trace_interrupted = ""
+        self._require_trace = require_trace
+        self._emit(replace(self._snapshot, busy=True, requesting=True, request_status="", request_message="正在核对当前档位…",
                            attempt=SinkAttempt(request, capture_session)))
 
-        def finish(message, **changes):
+        def finish(message, *, verified=False, **changes):
             if generation == self._generation:
-                attempt = replace(self._snapshot.attempt, result=message)
+                attempt = replace(self._snapshot.attempt, result=message, verified=verified)
                 self._emit(replace(self._snapshot, busy=False, requesting=False, request_message=message,
                                    attempt=attempt, **changes))
+                if completed:
+                    completed(self._snapshot)
 
         def failed(error):
             lead = "未能确认协商结果" if deadline else "请求未发出"
@@ -251,7 +278,12 @@ class SinkCapabilities(QObject):
 
         def check_ready(line):
             if line != "PE_SNK_READY":
-                failed(f"手动档位请求要求 SINK 处于 SPR 就绪状态，当前为 {line}")
+                if require_trace and monotonic() < ready_deadline and line in (
+                    "PE_SNK_SELECT_CAPABILITY", "PE_SNK_TRANSITION_SINK", "PE_SNK_GET_PPS_STATUS",
+                ):
+                    QTimer.singleShot(50, self, lambda: query("SINK:STATUS?", check_ready))
+                else:
+                    failed(f"档位请求要求 SINK 处于 SPR 就绪状态，当前为 {line}")
                 return
             query(f"SINK:PDO? {parameters[0]}", check_pdo)
 
@@ -266,7 +298,7 @@ class SinkCapabilities(QObject):
             baseline = self._request_state(line)
             if baseline[0] == "PENDING":
                 failed("设备仍在处理上一次请求")
-            elif baseline == ("ACCEPTED", parameters):
+            elif not require_trace and baseline == ("ACCEPTED", parameters):
                 self._read_contract(query, check_existing)
             else:
                 query("SYST:ERR?", send)
@@ -311,11 +343,15 @@ class SinkCapabilities(QObject):
                 finish(f"DRPD 未执行该请求 · {line}")
 
         def poll():
-            query("SINK:REQUEST:STATUS?", check_outcome)
+            if require_trace and self._trace_interrupted and generation == self._generation:
+                finish(self._trace_interrupted)
+            else:
+                query("SINK:REQUEST:STATUS?", check_outcome)
 
         def wait_for_contract():
             if monotonic() >= deadline:
-                finish("等待协商完成超时，请读取当前 PDO 和实际 VBUS")
+                finish("等待合约或 Request / Accept / PS_RDY 捕获证据超时" if require_trace
+                       else "等待协商完成超时，请读取当前 PDO 和实际 VBUS")
             else:
                 QTimer.singleShot(100, self, poll)
 
@@ -323,12 +359,17 @@ class SinkCapabilities(QObject):
             nonlocal baseline
             outcome = self._request_state(line)
             state, received_parameters = outcome
-            if received_parameters != parameters or outcome == baseline:
+            traced = self._snapshot.attempt.frames
+            if received_parameters != parameters or (outcome == baseline and not (require_trace and len(traced) >= 2)):
                 if outcome != baseline:
                     baseline = None
                 wait_for_contract()
             elif state in _REQUEST_FAILURES:
-                finish(_REQUEST_FAILURES[state], request_status=state)
+                failure_frame = {"REJECTED": "Reject", "WAIT": "Wait", "NOT_SUPPORTED": "Not_Supported"}.get(state)
+                if require_trace and failure_frame and (not traced or traced[-1][0] != failure_frame) and monotonic() < deadline:
+                    wait_for_contract()
+                else:
+                    finish(_REQUEST_FAILURES[state], request_status=state)
             elif state == "ACCEPTED":
                 query("SINK:STATUS?", check_completion)
             else:
@@ -344,8 +385,13 @@ class SinkCapabilities(QObject):
 
         def check_contract(kind, voltage, current):
             if kind == request.pdo.kind and contract_matches(voltage, current):
+                if require_trace and (self._trace_interrupted or tuple(name for name, _ in self._snapshot.attempt.frames)
+                                      != ("Request", "Accept", "PS_RDY")):
+                    wait_for_contract()
+                    return
                 finish(f"协商完成 · 档位 {request.pdo.position} · {voltage / 1000:g} V · {current / 1000:g} A",
-                       negotiated_type=kind, negotiated_mv=voltage, negotiated_ma=current, request_status="ACCEPTED")
+                       verified=True, negotiated_type=kind, negotiated_mv=voltage, negotiated_ma=current,
+                       request_status="ACCEPTED")
             else:
                 wait_for_contract()
 
@@ -354,9 +400,19 @@ class SinkCapabilities(QObject):
     def observe(self, event):
         attempt = self._snapshot.attempt
         if (attempt is None or self._trace_interrupted or not attempt.sent or attempt.device_timestamp_us is None
-                or event.session_id != attempt.capture_session or event.sop != "SOP" or event.message is None
-                or event.crc == "invalid" or event.record.decode_result
+                or event.session_id != attempt.capture_session or event.record is None
                 or not 0 <= event.timestamp_us - attempt.device_timestamp_us <= _REQUEST_TIMEOUT_S * 1_000_000):
+            return
+        if self._require_trace and self._snapshot.requesting and (event.message_name in ("Hard Reset", "Soft_Reset")
+                                                                 or event.event_type == "Detach"):
+            self._trace_interrupted = f"协商期间检测到 {event.event_type or event.message_name}"
+            return
+        if (self._require_trace and self._snapshot.requesting and event.crc == "invalid" and event.sop == "SOP"
+                and event.message_name in ("Request", "Accept", "PS_RDY", "Reject", "Wait")):
+            self._trace_interrupted = f"协商期间的 {event.message_name} 报文 CRC 无效"
+            return
+        if (event.sop != "SOP" or event.message is None or event.crc == "invalid" or event.record.decode_result
+                or (self._require_trace and event.crc != "valid")):
             return
         frames = attempt.frames
         last = frames[-1][0] if frames else ""
@@ -366,13 +422,16 @@ class SinkCapabilities(QObject):
                 return
         elif name == "Request" and event.sender == "Sink":
             if last == "Accept" or not attempt.request.matches_frame(event.message):
-                self._trace_interrupted = True
+                self._trace_interrupted = "协商期间捕获到另一条 Request，无法确认报文归属"
             return
         elif event.sender != "Source" or name not in {
             "Request": ("Accept", "Reject", "Wait", "Not_Supported"), "Accept": ("PS_RDY",),
         }.get(last, ()):
             return
         self._emit(replace(self._snapshot, attempt=replace(attempt, frames=(*frames, (name, event.session_index)))))
+
+    def read_contract(self, received, failed):
+        self._read_contract(lambda command, callback: self._protocol.query_text(command, callback, errback=failed), received)
 
     @staticmethod
     def _read_contract(query, received):
