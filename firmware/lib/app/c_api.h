@@ -17,6 +17,9 @@ void electronicLoadInit(void);
 /** Runs one non-blocking iteration of the application superloop. */
 void electronicLoadRunOnce(void);
 
+/** Immediately disconnects the power stage and resets the feedback loops. */
+void electronicLoadEmergencyDisable(void);
+
 /**
  * Copies bytes received by USB CDC into the application receive queue.
  *
@@ -27,6 +30,15 @@ void electronicLoadUsbReceived(const uint8_t *data, uint32_t length);
 
 /** Notifies the application that the active USB CDC transfer completed. */
 void electronicLoadUsbTransmitComplete(void);
+
+/** Notifies the application of CDC configuration and deinitialization. */
+void electronicLoadUsbConfigured(uint8_t configured);
+
+/** Reports USB bus suspend or resume. */
+void electronicLoadUsbSuspended(uint8_t suspended);
+
+/** Reports the host terminal's CDC DTR state. */
+void electronicLoadUsbControlLineState(uint8_t dtr);
 
 /** Handles the active-low INA226 alert from the GPIO interrupt callback. */
 void electronicLoadInaAlert(void);

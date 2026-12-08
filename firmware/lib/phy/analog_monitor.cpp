@@ -10,7 +10,7 @@ namespace ElectronicLoad::PHY {
 AnalogMonitor::AnalogMonitor(ADC_HandleTypeDef &adc) : _adc(adc) {
 }
 
-void AnalogMonitor::init(uint32_t nowMs) {
+bool AnalogMonitor::init(uint32_t nowMs) {
     _readings = {};
     _leftValid = false;
     _rightValid = false;
@@ -21,16 +21,23 @@ void AnalogMonitor::init(uint32_t nowMs) {
     _temperaturePhase = TemperaturePhase::WaitRight;
     _watchdogCode = 0;
 
+    // CubeMX enables the stream IRQ before HAL starts the circular transfer.
+    HAL_NVIC_DisableIRQ(DMA2_Stream0_IRQn);
     _adcReady = HAL_ADC_Start_DMA(&_adc,
-        reinterpret_cast<uint32_t *>(_adcDmaBuffer),
+        reinterpret_cast<uint32_t *>(const_cast<uint16_t *>(_adcDmaBuffer)),
         static_cast<uint32_t>(sizeof(_adcDmaBuffer) / sizeof(_adcDmaBuffer[0]))) == HAL_OK;
     if (_adcReady) {
+        // The superloop polls the DMA buffer; only transfer errors need an IRQ.
+        __HAL_DMA_DISABLE_IT(_adc.DMA_Handle, DMA_IT_HT | DMA_IT_TC);
+        HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
         applyWatchdog(0, false);
     }
+    return _adcReady;
 }
 
 void AnalogMonitor::run(uint32_t nowMs) {
-    if (!_adcReady) {
+    if (!_adcReady || HAL_ADC_GetError(&_adc) != HAL_ADC_ERROR_NONE) {
+        _readings.fastCurrentValid = false;
         return;
     }
     if (static_cast<uint32_t>(nowMs - _lastSampleMs) < SamplePeriodMs) {
@@ -85,11 +92,15 @@ void AnalogMonitor::setCurrentLimit(float amps) {
         return;
     }
     const uint16_t code = Logic::Math::fastCurrentToAdcCode(amps);
-    if (code == _watchdogCode) {
-        return;
+    if (code != _watchdogCode) {
+        _watchdogCode = code;
+        applyWatchdog(code, true);
     }
-    _watchdogCode = code;
-    applyWatchdog(code, true);
+    if (!__HAL_ADC_GET_IT_SOURCE(&_adc, ADC_IT_AWD)) {
+        // The ISR masks repeat interrupts until the superloop handles the cut.
+        __HAL_ADC_CLEAR_FLAG(&_adc, ADC_FLAG_AWD);
+        __HAL_ADC_ENABLE_IT(&_adc, ADC_IT_AWD);
+    }
 }
 
 void AnalogMonitor::disableCurrentLimit() {
@@ -112,7 +123,7 @@ void AnalogMonitor::applyWatchdog(uint16_t code, bool enable) {
         : ADC_ANALOGWATCHDOG_NONE;
     config.HighThreshold = enable ? code : 0;
     config.LowThreshold = 0;
-    config.ITMode = enable ? ENABLE : DISABLE;
+    config.ITMode = DISABLE;
     (void)HAL_ADC_AnalogWDGConfig(&_adc, &config);
 }
 

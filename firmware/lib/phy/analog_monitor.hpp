@@ -2,8 +2,7 @@
  * @file analog_monitor.hpp
  * @brief ADC-backed fast-current and dual-thermistor monitor.
  *
- * ADC1 runs a continuous 3-channel scan into a circular DMA buffer:
- * PA4 (fast current), PA5 (multiplexed thermistors), PA6 (reserved).
+ * ADC1 scans PA4 (fast current) and PA5 (multiplexed sense) into a circular DMA buffer.
  * The fast-current channel also has the analog watchdog enabled so the
  * application can cut TC_EN from the ADC interrupt within a few microseconds.
  */
@@ -29,7 +28,7 @@ class AnalogMonitor {
 public:
     explicit AnalogMonitor(ADC_HandleTypeDef &adc);
 
-    void init(uint32_t nowMs);
+    bool init(uint32_t nowMs);
     void run(uint32_t nowMs);
     const AnalogReadings &readings() const;
 
@@ -56,7 +55,7 @@ private:
     static constexpr uint32_t MuxSettleMs = 1;
 
     ADC_HandleTypeDef &_adc;
-    uint16_t _adcDmaBuffer[3] = {};
+    alignas(uint32_t) volatile uint16_t _adcDmaBuffer[2] = {};
     AnalogReadings _readings;
     TemperaturePhase _temperaturePhase = TemperaturePhase::Idle;
     uint32_t _lastSampleMs = 0;

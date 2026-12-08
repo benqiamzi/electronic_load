@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "load_math.hpp"
+#include "main.h"
 
 namespace ElectronicLoad::Logic {
 
@@ -54,21 +55,18 @@ LoadController::LoadController(PHY::LoadOutput &output) : _output(output) {
 }
 
 void LoadController::init(bool hardwareReady, uint32_t nowMs) {
-    _output.makeSafe();
     _hardwareReady = hardwareReady;
     _lastControlMs = nowMs;
-    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-    DWT->CYCCNT = 0;
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-    _limitOffCycles = CurrentLimitOffTimeUs * (SystemCoreClock / 1000000U);
     if (!hardwareReady) {
         _state = LoadState::Fault;
         _fault = LoadFault::SensorFailure;
+        (void)applyFanDuty();
     }
 }
 
 void LoadController::run(uint32_t nowMs) {
-    if (_overcurrentPending) {
+    if (_overcurrentPending ||
+        (input() && HAL_GPIO_ReadPin(INA226_INT_GPIO_Port, INA226_INT_Pin) == GPIO_PIN_RESET)) {
         _overcurrentPending = false;
         latchOverCurrent(OverCurrentSource::Ina226Alert);
         trip(LoadFault::OverCurrent);
@@ -77,18 +75,26 @@ void LoadController::run(uint32_t nowMs) {
     if (_currentLimitPending) {
         _currentLimitPending = false;
         if (input()) {
-            _currentLimitActive = true;
-            _limitStartCycles = DWT->CYCCNT;
+            _outputWaiting = true;
+            _outputResetMs = HAL_GetTick();
             ++_limitEventCount;
         }
     }
-    if (_currentLimitActive && input() &&
-        static_cast<uint32_t>(DWT->CYCCNT - _limitStartCycles) >= _limitOffCycles) {
-        _currentLimitActive = false;
-        _output.enabled(true);
+
+    if (_usbShutdownPending) {
+        return;
     }
 
-    if (_state != LoadState::Ramping && _state != LoadState::Enabled) {
+    if (_inputWatchdogActive && nowMs - _lastInputWatchdogMs >= InputWatchdogMs) {
+        ++_inputWatchdogTrips;
+        (void)disable(nowMs);
+    }
+
+    if (!input()) {
+        if (_fanCooldownActive && nowMs - _fanCooldownStartedMs >= FanCooldownMs) {
+            _fanCooldownActive = false;
+            (void)applyFanDuty();
+        }
         _lastControlMs = nowMs;
         return;
     }
@@ -125,6 +131,24 @@ void LoadController::run(uint32_t nowMs) {
         }
     }
 
+    if (_outputWaiting) {
+        _lastControlMs = nowMs;
+        if (HAL_GetTick() - _outputResetMs < OutputSettleTicks) {
+            return;
+        }
+
+        // A shutdown ISR must not run between the protection check and the GPIO writes.
+        const uint32_t irqMask = __get_PRIMASK();
+        __disable_irq();
+        if (!_usbShutdownPending && !_overcurrentPending && !_currentLimitPending &&
+            HAL_GPIO_ReadPin(INA226_INT_GPIO_Port, INA226_INT_Pin) == GPIO_PIN_SET) {
+            _output.connect(_channelMode);
+            _outputWaiting = false;
+        }
+        __set_PRIMASK(irqMask);
+        return;
+    }
+
     if (_dacManualMode) {
         _lastControlMs = nowMs;
         _state = LoadState::Enabled;
@@ -144,7 +168,9 @@ void LoadController::run(uint32_t nowMs) {
 
     // Software average-current loop was replaced by the hardware clamp: the
     // DAC carries the real setpoint again and the analog loop regulates.
-    if (!_output.setCurrent(_appliedCurrentA, _channelMode)) {
+    const float dacCurrentA = DualChannelCurrentCorrectionEnabled && _channelMode == LoadChannelMode::Both
+        ? Math::correctedDualChannelCurrentA(_appliedCurrentA) : _appliedCurrentA;
+    if (!_output.setCurrent(dacCurrentA, _channelMode)) {
         trip(LoadFault::OutputFailure);
         return;
     }
@@ -155,10 +181,19 @@ void LoadController::run(uint32_t nowMs) {
 
 void LoadController::measurements(const Measurements &newMeasurements) {
     _measurements = newMeasurements;
+    (void)applyFanDuty();
 }
 
 void LoadController::notifyOverCurrentFromIsr() {
     _overcurrentPending = true;
+}
+
+void LoadController::notifyUsbShutdownFromIsr() {
+    _usbShutdownPending = true;
+}
+
+void LoadController::acknowledgeUsbShutdown() {
+    _usbShutdownPending = false;
 }
 
 void LoadController::notifyCurrentLimitFromIsr() {
@@ -166,7 +201,7 @@ void LoadController::notifyCurrentLimitFromIsr() {
 }
 
 float LoadController::currentLimitA() const {
-    return input() ? _currentLimitA : 0.0f;
+    return input() ? DefaultCurrentProtectionA : 0.0f;
 }
 
 uint32_t LoadController::currentLimitEvents() const {
@@ -174,12 +209,15 @@ uint32_t LoadController::currentLimitEvents() const {
 }
 
 uint32_t LoadController::currentLimitOffTimeUs() const {
-    return CurrentLimitOffTimeUs;
+    return OutputSettleTimeUs;
 }
 
 ControlResult LoadController::current(float amps) {
-    if (!std::isfinite(amps) || amps < 0.0f || amps > MaximumCurrentA) {
-        return ControlResult::failure("Current must be between 0 and 2.5 A");
+    const bool dualChannel = _channelMode == LoadChannelMode::Both;
+    const float maximumCurrent = dualChannel ? MaximumDualChannelCurrentA : MaximumSingleChannelCurrentA;
+    if (!std::isfinite(amps) || amps < 0.0f || amps > maximumCurrent) {
+        return ControlResult::failure(dualChannel ? "Current must be between 0 and 6 A in BOTH mode"
+                                                  : "Current must be between 0 and 2.5 A in single-channel mode");
     }
     if (amps > _protectionThresholds.currentA) {
         return ControlResult::failure("Requested current exceeds protection threshold");
@@ -211,13 +249,15 @@ ControlResult LoadController::channelMode(LoadChannelMode mode) {
     if (_state != LoadState::Disabled) {
         return ControlResult::failure("Disable load before changing channel mode");
     }
-    _output.makeSafe();
+    if (!_output.makeSafe()) {
+        trip(LoadFault::OutputFailure);
+        return ControlResult::failure("Unable to initialize selected channel mode");
+    }
     _appliedCurrentA = 0.0f;
     _dacManualMode = false;
     _channelMode = mode;
-    if (!_output.setCurrent(0.0f, _channelMode)) {
-        trip(LoadFault::OutputFailure);
-        return ControlResult::failure("Unable to initialize selected channel mode");
+    if (mode != LoadChannelMode::Both) {
+        _requestedCurrentA = std::min(_requestedCurrentA, MaximumSingleChannelCurrentA);
     }
     return ControlResult::ok();
 }
@@ -233,9 +273,30 @@ ControlResult LoadController::fanDuty(float dutyPercent) {
     if (input() && dutyPercent < PHY::LoadOutput::MinimumActiveFanDutyPercent) {
         return ControlResult::failure("Fan duty must be at least 30 percent while load is enabled");
     }
-    if (!_output.setFanDuty(dutyPercent)) {
+    if (dutyPercent < 100.0f && fanNeedsFullSpeed()) {
+        return ControlResult::failure("Fan must run at 100 percent above 30 W or during a fault");
+    }
+    if (_state == LoadState::Disabled) {
+        if (_fanCooldownActive) {
+            return ControlResult::failure("Wait for the 10-second fan cooldown to finish");
+        }
+        _idleFanDutyPercent = dutyPercent;
+    }
+    _manualFanDutyPercent = dutyPercent;
+    _automaticFan = false;
+    if (!applyFanDuty()) {
         trip(LoadFault::OutputFailure);
         return ControlResult::failure("Unable to set fan duty");
+    }
+    return ControlResult::ok();
+}
+
+ControlResult LoadController::automaticFanDuty() {
+    _automaticFan = true;
+    _idleFanDutyPercent = 0.0f;
+    if (!applyFanDuty()) {
+        trip(LoadFault::OutputFailure);
+        return ControlResult::failure("Unable to set automatic fan duty");
     }
     return ControlResult::ok();
 }
@@ -244,23 +305,50 @@ float LoadController::fanDuty() const {
     return _output.fanDuty();
 }
 
+bool LoadController::fanNeedsFullSpeed() const {
+    return _state == LoadState::Fault ||
+        (input() && _measurements.valid && _measurements.powerW > FullSpeedFanPowerW);
+}
+
+bool LoadController::applyFanDuty() {
+    float dutyPercent = _manualFanDutyPercent;
+    if (fanNeedsFullSpeed()) {
+        dutyPercent = 100.0f;
+    } else if (_fanCooldownActive) {
+        dutyPercent = _fanCooldownDutyPercent;
+    } else if (!input()) {
+        dutyPercent = _idleFanDutyPercent;
+    } else if (_automaticFan) {
+        constexpr float minimumDuty = MinimumAutomaticFanDutyPercent;
+        const float powerW = _measurements.valid ? _measurements.powerW : 0.0f;
+        const float ratio = std::clamp(powerW / FullSpeedFanPowerW, 0.0f, 1.0f);
+        dutyPercent = minimumDuty + (100.0f - minimumDuty) * ratio;
+    }
+    return _output.fanDuty() == dutyPercent || _output.setFanDuty(dutyPercent);
+}
+
 ControlResult LoadController::input(bool enabledValue, uint32_t nowMs) {
     if (!enabledValue) {
-        disable();
-        return ControlResult::ok();
+        return disable(nowMs) ? ControlResult::ok()
+                              : ControlResult::failure("Unable to zero DAC outputs");
     }
     if (_state == LoadState::Fault) {
         return ControlResult::failure("A latched fault must be cleared first");
     }
+    if (_usbShutdownPending) {
+        return ControlResult::failure("USB session is closing");
+    }
+    if (input()) {
+        return ControlResult::ok();
+    }
     if (!conditionsSafeForEnable(_requestedCurrentA, nowMs)) {
         return ControlResult::failure("Measurements or operating point are not safe");
     }
-    if (_output.fanDuty() < PHY::LoadOutput::MinimumActiveFanDutyPercent &&
-        !_output.setFanDuty(PHY::LoadOutput::MinimumActiveFanDutyPercent)) {
-        trip(LoadFault::OutputFailure);
-        return ControlResult::failure("Unable to start cooling fan");
+    if (!_automaticFan) {
+        _manualFanDutyPercent = std::max(
+            _manualFanDutyPercent, PHY::LoadOutput::MinimumActiveFanDutyPercent);
     }
-    if (!_output.setCurrent(0.0f, _channelMode)) {
+    if (!_output.makeSafe()) {
         trip(LoadFault::OutputFailure);
         return ControlResult::failure("Unable to initialize DAC output");
     }
@@ -269,18 +357,46 @@ ControlResult LoadController::input(bool enabledValue, uint32_t nowMs) {
     _overCurrentSource = OverCurrentSource::None;
     _overCurrentIna226A = 0.0f;
     _overCurrentFastA = 0.0f;
-    _currentLimitA = CurrentLimitMaxA;
-    _currentLimitActive = false;
     _currentLimitPending = false;
     _limitEventCount = 0;
-    _lastControlMs = nowMs;
-    _output.enabled(true);
+    _outputResetMs = HAL_GetTick();
+    _outputWaiting = true;
     _state = LoadState::Ramping;
+    _fanCooldownActive = false;
+    _idleFanDutyPercent = 0.0f;
+    if (!applyFanDuty()) {
+        trip(LoadFault::OutputFailure);
+        return ControlResult::failure("Unable to start cooling fan");
+    }
     return ControlResult::ok();
 }
 
 bool LoadController::input() const {
     return _state == LoadState::Ramping || _state == LoadState::Enabled;
+}
+
+ControlResult LoadController::startWatchedInput(uint32_t nowMs) {
+    if (input()) {
+        return ControlResult::failure("Output must be off before starting watched input");
+    }
+    const ControlResult result = input(true, nowMs);
+    if (result.success) {
+        _lastInputWatchdogMs = nowMs;
+        _inputWatchdogActive = true;
+    }
+    return result;
+}
+
+bool LoadController::renewInputWatchdog(uint32_t nowMs) {
+    if (!_inputWatchdogActive || _usbShutdownPending || nowMs - _lastInputWatchdogMs >= InputWatchdogMs) {
+        return false;
+    }
+    _lastInputWatchdogMs = nowMs;
+    return true;
+}
+
+uint32_t LoadController::inputWatchdogTrips() const {
+    return _inputWatchdogTrips;
 }
 
 ControlResult LoadController::clearFault(uint32_t nowMs) {
@@ -305,6 +421,7 @@ ControlResult LoadController::clearFault(uint32_t nowMs) {
     }
     _fault = LoadFault::None;
     _state = LoadState::Disabled;
+    (void)applyFanDuty();
     return ControlResult::ok();
 }
 
@@ -332,22 +449,23 @@ bool LoadController::temperatureProtectionEnabled() const {
 }
 
 void LoadController::reset(uint32_t nowMs) {
-    disable();
+    const bool dacZeroed = disable(nowMs);
     _requestedCurrentA = 0.0f;
     _channelMode = LoadChannelMode::A;
-    (void)_output.setCurrent(0.0f, _channelMode);
-    (void)clearFault(nowMs);
+    if (dacZeroed) {
+        (void)clearFault(nowMs);
+    }
 }
 
 ControlResult LoadController::diagnosticDac(float amps) {
     if (_state != LoadState::Disabled) {
         return ControlResult::failure("DAC diagnostic requires disabled state");
     }
-    if (!std::isfinite(amps) || amps < 0.0f || amps > MaximumCurrentA) {
+    if (!std::isfinite(amps) || amps < 0.0f || amps > MaximumSingleChannelCurrentA) {
         return ControlResult::failure("DAC diagnostic value must be between 0 and 2.5 A");
     }
 
-    _output.enabled(false);
+    PHY::LoadOutput::emergencyDisableFromIsr();
     if (!_output.setCurrent(amps, _channelMode)) {
         trip(LoadFault::OutputFailure);
         return ControlResult::failure("Unable to write DAC diagnostic value");
@@ -369,7 +487,7 @@ ControlResult LoadController::diagnosticDacZero() {
         _appliedCurrentA = 0.0f;
         _state = LoadState::Enabled;
     } else {
-        _output.enabled(false);
+        PHY::LoadOutput::emergencyDisableFromIsr();
     }
     return ControlResult::ok();
 }
@@ -388,6 +506,9 @@ ControlResult LoadController::diagnosticDacVoltage(uint8_t channel, float volts)
 
     const bool live = input();
     if (live) {
+        if (_outputWaiting || _currentLimitPending) {
+            return ControlResult::failure("Wait for the load output to reconnect");
+        }
         if ((_channelMode == LoadChannelMode::A && channel != 1U) ||
             (_channelMode == LoadChannelMode::B && channel != 2U)) {
             return ControlResult::failure("DAC channel does not match selected load mode");
@@ -395,7 +516,7 @@ ControlResult LoadController::diagnosticDacVoltage(uint8_t channel, float volts)
         const float otherVoltage = _dacManualMode
             ? _output.dacVoltage(channel == 1U ? 2U : 1U) : 0.0f;
         if (volts + otherVoltage > MaximumLiveDacVoltageSum + 0.00001f) {
-            return ControlResult::failure("Live DAC A+B total must not exceed 0.5 V");
+            return ControlResult::failure("Live DAC A+B setpoints exceed the 2.5 A total limit");
         }
         const float estimatedCurrentA =
             (volts + otherVoltage) / Math::DacVoltsPerChannelAmp;
@@ -411,7 +532,7 @@ ControlResult LoadController::diagnosticDacVoltage(uint8_t channel, float volts)
             return ControlResult::failure("Unable to enter manual DAC control");
         }
     } else {
-        _output.enabled(false);
+        PHY::LoadOutput::emergencyDisableFromIsr();
     }
     if (!_output.setDacVoltage(channel, volts)) {
         trip(LoadFault::OutputFailure);
@@ -471,7 +592,8 @@ bool LoadController::conditionsSafeForEnable(float requestedCurrent, uint32_t no
     const float offCurrentLimit = std::min(0.2f, _protectionThresholds.currentA);
     const bool fastCurrentSafe = !FastCurrentProtectionEnabled ||
         _measurements.fastCurrentA <= offCurrentLimit;
-    return _hardwareReady && measurementFresh(nowMs) &&
+    return _hardwareReady && !_overcurrentPending && measurementFresh(nowMs) &&
+        HAL_GPIO_ReadPin(INA226_INT_GPIO_Port, INA226_INT_Pin) == GPIO_PIN_SET &&
         _measurements.currentA <= offCurrentLimit && fastCurrentSafe &&
         _measurements.voltageV <= _protectionThresholds.voltageV &&
         _measurements.powerW <= _protectionThresholds.powerW &&
@@ -481,15 +603,15 @@ bool LoadController::conditionsSafeForEnable(float requestedCurrent, uint32_t no
 }
 
 void LoadController::trip(LoadFault newFault) {
-    _output.makeSafe();
+    (void)_output.makeSafe();
+    _inputWatchdogActive = false;
     _dacManualMode = false;
-    (void)_output.setFanDuty(100.0f);
     _appliedCurrentA = 0.0f;
-    _currentLimitA = 0.0f;
-    _currentLimitActive = false;
+    _outputWaiting = false;
     _currentLimitPending = false;
     _fault = newFault;
     _state = LoadState::Fault;
+    (void)applyFanDuty();
 }
 
 void LoadController::latchOverCurrent(OverCurrentSource source) {
@@ -498,17 +620,24 @@ void LoadController::latchOverCurrent(OverCurrentSource source) {
     _overCurrentFastA = _measurements.fastCurrentA;
 }
 
-void LoadController::disable() {
-    _output.makeSafe();
+bool LoadController::disable(uint32_t nowMs) {
+    const bool dacZeroed = _output.makeSafe();
+    _inputWatchdogActive = false;
+    if (input() && dacZeroed) {
+        _fanCooldownDutyPercent = _output.fanDuty();
+        _fanCooldownStartedMs = nowMs;
+        _fanCooldownActive = true;
+    }
     _dacManualMode = false;
     _appliedCurrentA = 0.0f;
-    _currentLimitA = 0.0f;
-    _currentLimitActive = false;
+    _outputWaiting = false;
     _currentLimitPending = false;
     if (_state != LoadState::Fault) {
-        _state = LoadState::Disabled;
-        _fault = LoadFault::None;
+        _state = dacZeroed ? LoadState::Disabled : LoadState::Fault;
+        _fault = dacZeroed ? LoadFault::None : LoadFault::OutputFailure;
     }
+    (void)applyFanDuty();
+    return dacZeroed;
 }
 
 } // namespace ElectronicLoad::Logic

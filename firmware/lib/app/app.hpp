@@ -14,6 +14,7 @@
 
 #include "lib/logic/load_controller.hpp"
 #include "lib/phy/analog_monitor.hpp"
+#include "lib/phy/beeper.hpp"
 #include "lib/phy/dac8552.hpp"
 #include "lib/phy/ina226.hpp"
 #include "lib/phy/load_output.hpp"
@@ -43,18 +44,24 @@ public:
     /** Marks the active USB transmission complete from interrupt context. */
     void usbTransmitCompleteFromIsr();
 
+    void usbConfiguredFromIsr(bool configured);
+    void usbSuspendedFromIsr(bool suspended);
+    void usbControlLineFromIsr(bool dtr);
+
     /** Immediately disables the load after an INA226 alert interrupt. */
     void inaAlertFromIsr();
 
     /**
      * @brief Handles the fast-current analog-watchdog interrupt.
      *
-     * Pulls TC_EN low immediately; the control loop re-arms it after the
-     * fixed off-time and trims the watchdog threshold.
+     * Disconnects the gate drivers and asserts both feedback resets.
      */
     void currentLimitFromIsr();
 
 private:
+    void usbLinkLostFromIsr();
+    void synchronizeUsbSession(uint32_t nowMs);
+
     /** Updates the combined measurement snapshot when an INA226 sample is due. */
     void acquireMeasurements(uint32_t nowMs);
 
@@ -66,16 +73,20 @@ private:
     void updateStatusLed(uint32_t nowMs);
 
     static constexpr uint32_t Ina226PeriodMs = 10;
+    // Allow the first 35.2 ms INA226 averaging cycle to finish before reading.
+    static constexpr uint32_t Ina226StartupDelayMs = 50;
+    static constexpr bool BeeperEnabled = true;
 
     PHY::Dac8552 _dac;
     PHY::LoadOutput _output;
     PHY::Ina226 _ina226;
     PHY::AnalogMonitor _analogMonitor;
+    PHY::Beeper _beeper;
     Transport::UsbCdcTransport _transport;
     Logic::LoadController _controller;
     Proto::CommandInterpreter _commandInterpreter;
     PHY::Ina226Readings _ina226Readings;
-    uint32_t _lastIna226Ms = 0;
+    uint32_t _nextIna226ReadMs = 0;
     bool _ina226Valid = false;
     bool _initialized = false;
 };

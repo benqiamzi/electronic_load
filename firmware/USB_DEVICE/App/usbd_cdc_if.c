@@ -155,6 +155,7 @@ static int8_t CDC_Init_FS(void)
   /* Set Application Buffers */
   USBD_CDC_SetTxBuffer(&hUsbDeviceFS, UserTxBufferFS, 0);
   USBD_CDC_SetRxBuffer(&hUsbDeviceFS, UserRxBufferFS);
+  electronicLoadUsbConfigured(1U);
   return (USBD_OK);
   /* USER CODE END 3 */
 }
@@ -166,6 +167,7 @@ static int8_t CDC_Init_FS(void)
 static int8_t CDC_DeInit_FS(void)
 {
   /* USER CODE BEGIN 4 */
+  electronicLoadUsbConfigured(0U);
   return (USBD_OK);
   /* USER CODE END 4 */
 }
@@ -228,7 +230,11 @@ static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
     break;
 
     case CDC_SET_CONTROL_LINE_STATE:
-
+    if (length == 0U && pbuf != NULL)
+    {
+      const USBD_SetupReqTypedef *request = (const USBD_SetupReqTypedef *)pbuf;
+      electronicLoadUsbControlLineState((uint8_t)(request->wValue & 1U));
+    }
     break;
 
     case CDC_SEND_BREAK:
@@ -284,6 +290,10 @@ uint8_t CDC_Transmit_FS(uint8_t* Buf, uint16_t Len)
   uint8_t result = USBD_OK;
   /* USER CODE BEGIN 7 */
   USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef*)hUsbDeviceFS.pClassData;
+  if (hcdc == NULL || hUsbDeviceFS.dev_state != USBD_STATE_CONFIGURED)
+  {
+    return USBD_FAIL;
+  }
   if (hcdc->TxState != 0){
     return USBD_BUSY;
   }

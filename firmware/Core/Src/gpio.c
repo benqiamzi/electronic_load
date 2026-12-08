@@ -49,18 +49,22 @@ void MX_GPIO_Init(void)
   __HAL_RCC_GPIOH_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOD_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOC, V_SENSE_SEL0_Pin|V_SENSE_SEL1_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOC, STATUS_Pin|V_SENSE_SEL0_Pin|V_SENSE_SEL1_Pin, GPIO_PIN_RESET);
 
-  /* Keep the active-low status LED off until the application starts. */
-  HAL_GPIO_WritePin(STATUS_GPIO_Port, STATUS_Pin, GPIO_PIN_SET);
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(TC_EN_GPIO_Port, TC_EN_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(DAC_SYNC_GPIO_Port, DAC_SYNC_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(TC_EN_GPIO_Port, TC_EN_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(SW_CHB_GPIO_Port, SW_CHB_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, RES_CHB_Pin|RES_CHA_Pin|SW_CHA_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pins : STATUS_Pin V_SENSE_SEL0_Pin V_SENSE_SEL1_Pin */
   GPIO_InitStruct.Pin = STATUS_Pin|V_SENSE_SEL0_Pin|V_SENSE_SEL1_Pin;
@@ -69,12 +73,26 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : DAC_SYNC_Pin */
-  GPIO_InitStruct.Pin = DAC_SYNC_Pin;
+  /*Configure GPIO pins : TC_EN_Pin DAC_SYNC_Pin */
+  GPIO_InitStruct.Pin = TC_EN_Pin|DAC_SYNC_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(DAC_SYNC_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : SW_CHB_Pin */
+  GPIO_InitStruct.Pin = SW_CHB_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(SW_CHB_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : RES_CHB_Pin RES_CHA_Pin SW_CHA_Pin */
+  GPIO_InitStruct.Pin = RES_CHB_Pin|RES_CHA_Pin|SW_CHA_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pin : INA226_INT_Pin */
   GPIO_InitStruct.Pin = INA226_INT_Pin;
@@ -82,14 +100,7 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(INA226_INT_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : TC_EN_Pin */
-  GPIO_InitStruct.Pin = TC_EN_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(TC_EN_GPIO_Port, &GPIO_InitStruct);
-
-  /* EXTI interrupt init for the active-low INA226 alert output. */
+  /* EXTI interrupt init*/
   HAL_NVIC_SetPriority(EXTI9_5_IRQn, 2, 0);
   HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
 

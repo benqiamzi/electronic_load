@@ -10,10 +10,12 @@ namespace ElectronicLoad::Proto {
 
 CommandInterpreter::CommandInterpreter(Logic::LoadController &controller,
     PHY::Ina226 &ina226,
-    Transport::UsbCdcTransport &transport) :
+    Transport::UsbCdcTransport &transport,
+    PHY::Beeper &beeper) :
     _controller(controller),
     _ina226(ina226),
-    _transport(transport) {
+    _transport(transport),
+    _beeper(beeper) {
 }
 
 void CommandInterpreter::run(uint32_t nowMs) {
@@ -24,6 +26,14 @@ void CommandInterpreter::run(uint32_t nowMs) {
     while (_transport.pop(value)) {
         accept(value, nowMs);
     }
+}
+
+void CommandInterpreter::resetSession() {
+    _lineLength = 0;
+    _discardLine = false;
+    _errorHead = 0;
+    _errorTail = 0;
+    _errorCount = 0;
 }
 
 void CommandInterpreter::accept(uint8_t value, uint32_t nowMs) {
@@ -66,11 +76,36 @@ void CommandInterpreter::execute(uint32_t nowMs) {
 
     char response[192] = {};
     if (std::strcmp(command, "*IDN?") == 0) {
-        _transport.send("ElectronicLoad,EL-F411,0,0.3.7\n");
+        _transport.send("ElectronicLoad,EL-F411,0,0.3.10\n");
+        return;
+    }
+    if (std::strcmp(command, "SYST:WDOG?") == 0) {
+        std::snprintf(response, sizeof(response), "%lu,%lu\n",
+            static_cast<unsigned long>(Logic::LoadController::InputWatchdogMs),
+            static_cast<unsigned long>(_controller.inputWatchdogTrips()));
+        _transport.send(response);
+        return;
+    }
+    if (std::strcmp(command, "INP:WDOG ON") == 0) {
+        const auto result = _controller.startWatchedInput(nowMs);
+        if (result.success) {
+            _beeper.acknowledge();
+            _transport.send("1\n");
+        } else {
+            std::snprintf(response, sizeof(response), "ERROR,%s\n", result.error);
+            _transport.send(response);
+        }
+        return;
+    }
+    if (std::strcmp(command, "INP:WDOG:KEEP") == 0) {
+        _transport.send(_controller.renewInputWatchdog(nowMs) ? "1\n" : "0\n");
         return;
     }
     if (std::strcmp(command, "*RST") == 0) {
         _controller.reset(nowMs);
+        if (_controller.state() == Logic::LoadState::Disabled) {
+            _beeper.acknowledge();
+        }
         return;
     }
     if (commandEquals(command, "INP?", "INPUT?")) {
@@ -135,7 +170,8 @@ void CommandInterpreter::execute(uint32_t nowMs) {
         return;
     }
     if (commandEquals(command, "SYST:FAULT:CLEAR", "SYSTEM:FAULT:CLEAR")) {
-        sendControlError(_controller.clearFault(nowMs));
+        const bool faultWasActive = _controller.state() == Logic::LoadState::Fault;
+        finishControl(_controller.clearFault(nowMs), faultWasActive);
         return;
     }
     if (commandEquals(command, "SYST:PROT?", "SYSTEM:PROTECTION?")) {
@@ -143,11 +179,11 @@ void CommandInterpreter::execute(uint32_t nowMs) {
         return;
     }
     if (commandEquals(command, "SYST:PROT:DEF", "SYSTEM:PROTECTION:DEFAULT")) {
-        sendProtectionSettings(_controller.setProtectionThresholds({}));
+        sendProtectionSettings(_controller.setProtectionThresholds({}), true);
         return;
     }
     if (commandEquals(command, "DIAG:DAC:ZERO", "DIAGNOSTIC:DAC:ZERO")) {
-        sendControlError(_controller.diagnosticDacZero());
+        finishControl(_controller.diagnosticDacZero(), false);
         return;
     }
     if (commandEquals(command, "DIAG:DAC:MODE?", "DIAGNOSTIC:DAC:MODE?")) {
@@ -212,12 +248,13 @@ void CommandInterpreter::execute(uint32_t nowMs) {
     }
 
     if (commandEquals(command, "INP", "INPUT")) {
+        const bool wasEnabled = _controller.input();
         if (argument == nullptr) {
             pushError(-109, "Missing input state");
         } else if (std::strcmp(argument, "ON") == 0 || std::strcmp(argument, "1") == 0) {
-            sendControlError(_controller.input(true, nowMs));
+            finishControl(_controller.input(true, nowMs), !wasEnabled);
         } else if (std::strcmp(argument, "OFF") == 0 || std::strcmp(argument, "0") == 0) {
-            sendControlError(_controller.input(false, nowMs));
+            finishControl(_controller.input(false, nowMs), wasEnabled);
         } else {
             pushError(-222, "Input state must be ON or OFF");
         }
@@ -230,7 +267,7 @@ void CommandInterpreter::execute(uint32_t nowMs) {
                 "Expected four finite thresholds: volts,amps,watts,degC"));
             return;
         }
-        sendProtectionSettings(_controller.setProtectionThresholds(thresholds));
+        sendProtectionSettings(_controller.setProtectionThresholds(thresholds), true);
         return;
     }
     if (commandEquals(command, "SOUR:CURR", "SOURCE:CURRENT")) {
@@ -239,30 +276,35 @@ void CommandInterpreter::execute(uint32_t nowMs) {
             pushError(-104, "Current must be a finite number");
             return;
         }
-        sendControlError(_controller.current(value));
+        const bool changed = value != _controller.current() || _controller.dacManualMode();
+        finishControl(_controller.current(value), changed);
         return;
     }
     if (commandEquals(command, "SOUR:CHAN", "SOURCE:CHANNEL")) {
         if (argument == nullptr) {
             pushError(-109, "Missing channel mode");
         } else if (std::strcmp(argument, "A") == 0) {
-            sendControlError(_controller.channelMode(Logic::LoadChannelMode::A));
+            finishControl(_controller.channelMode(Logic::LoadChannelMode::A));
         } else if (std::strcmp(argument, "B") == 0) {
-            sendControlError(_controller.channelMode(Logic::LoadChannelMode::B));
+            finishControl(_controller.channelMode(Logic::LoadChannelMode::B));
         } else if (std::strcmp(argument, "BOTH") == 0) {
-            sendControlError(_controller.channelMode(Logic::LoadChannelMode::Both));
+            finishControl(_controller.channelMode(Logic::LoadChannelMode::Both));
         } else {
             pushError(-222, "Channel mode must be A, B, or BOTH");
         }
         return;
     }
     if (commandEquals(command, "FAN:DUTY", "FAN:DUTY")) {
-        float value = 0.0f;
-        if (argument == nullptr || !parseNumber(argument, value)) {
-            pushError(-104, "Fan duty must be a finite number");
+        if (argument != nullptr && std::strcmp(argument, "AUTO") == 0) {
+            finishControl(_controller.automaticFanDuty());
             return;
         }
-        sendControlError(_controller.fanDuty(value));
+        float value = 0.0f;
+        if (argument == nullptr || !parseNumber(argument, value)) {
+            pushError(-104, "Fan duty must be a finite number or AUTO");
+            return;
+        }
+        finishControl(_controller.fanDuty(value));
         return;
     }
     if (commandEquals(command, "DIAG:DAC", "DIAGNOSTIC:DAC")) {
@@ -271,7 +313,7 @@ void CommandInterpreter::execute(uint32_t nowMs) {
             pushError(-104, "DAC diagnostic value must be a finite number");
             return;
         }
-        sendControlError(_controller.diagnosticDac(value));
+        finishControl(_controller.diagnosticDac(value), false);
         return;
     }
     if (commandEquals(command, "DIAG:DAC:VOLT", "DIAGNOSTIC:DAC:VOLTAGE")) {
@@ -296,8 +338,8 @@ void CommandInterpreter::execute(uint32_t nowMs) {
             pushError(-104, "DAC voltage must be a finite number");
             return;
         }
-        sendControlError(_controller.diagnosticDacVoltage(
-            static_cast<uint8_t>(channel), volts));
+        finishControl(_controller.diagnosticDacVoltage(
+            static_cast<uint8_t>(channel), volts), false);
         return;
     }
 
@@ -326,17 +368,22 @@ void CommandInterpreter::sendError() {
     _transport.send(response);
 }
 
-void CommandInterpreter::sendControlError(const Logic::ControlResult &result) {
+void CommandInterpreter::finishControl(const Logic::ControlResult &result, bool acknowledge) {
     if (!result) {
         pushError(-221, result.error != nullptr ? result.error : "Settings conflict");
+    } else if (acknowledge) {
+        _beeper.acknowledge();
     }
 }
 
-void CommandInterpreter::sendProtectionSettings(const Logic::ControlResult &result) {
+void CommandInterpreter::sendProtectionSettings(const Logic::ControlResult &result, bool acknowledge) {
     char response[128] = {};
     if (!result) {
         std::snprintf(response, sizeof(response), "ERROR,%s\n", result.error);
     } else {
+        if (acknowledge) {
+            _beeper.acknowledge();
+        }
         const auto &thresholds = _controller.protectionThresholds();
         std::snprintf(response, sizeof(response), "%.4f,%.4f,%.4f,%.4f,%u\n",
             thresholds.voltageV, thresholds.currentA, thresholds.powerW,

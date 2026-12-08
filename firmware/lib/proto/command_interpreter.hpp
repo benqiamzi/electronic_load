@@ -10,6 +10,7 @@
 #include <cstdint>
 
 #include "lib/logic/load_controller.hpp"
+#include "lib/phy/beeper.hpp"
 #include "lib/phy/ina226.hpp"
 #include "lib/transport/usb_cdc_transport.hpp"
 
@@ -19,9 +20,12 @@ class CommandInterpreter {
 public:
     CommandInterpreter(Logic::LoadController &controller,
         PHY::Ina226 &ina226,
-        Transport::UsbCdcTransport &transport);
+        Transport::UsbCdcTransport &transport,
+        PHY::Beeper &beeper);
 
     void run(uint32_t nowMs);
+    /** Drops a partial line and command errors belonging to the previous USB session. */
+    void resetSession();
 
 private:
     struct ErrorEntry {
@@ -33,8 +37,8 @@ private:
     void execute(uint32_t nowMs);
     void pushError(int code, const char *message);
     void sendError();
-    void sendControlError(const Logic::ControlResult &result);
-    void sendProtectionSettings(const Logic::ControlResult &result);
+    void finishControl(const Logic::ControlResult &result, bool acknowledge = true);
+    void sendProtectionSettings(const Logic::ControlResult &result, bool acknowledge = false);
     static bool parseProtectionThresholds(char *argument, Logic::ProtectionThresholds &thresholds);
     static bool commandEquals(const char *value, const char *shortForm,
         const char *longForm);
@@ -46,6 +50,7 @@ private:
     Logic::LoadController &_controller;
     PHY::Ina226 &_ina226;
     Transport::UsbCdcTransport &_transport;
+    PHY::Beeper &_beeper;
     std::array<char, LineSize> _line{};
     size_t _lineLength = 0;
     bool _discardLine = false;

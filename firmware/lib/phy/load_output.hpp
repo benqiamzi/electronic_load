@@ -22,20 +22,19 @@ public:
     float dacVoltage(uint8_t channel) const;
     bool setFanDuty(float dutyPercent);
     float fanDuty() const;
-    void enabled(bool enabled);
-    bool enabled() const;
-    void makeSafe();
+    void connect(Logic::LoadChannelMode mode);
+    bool makeSafe();
 
     static void emergencyDisableFromIsr();
 
     static constexpr float MinimumActiveFanDutyPercent = 30.0f;
+    static constexpr float StartupFanDutyPercent = 0.0f;
 
 private:
     Dac8552 &_dac;
     TIM_HandleTypeDef &_referenceTimer;
     TIM_HandleTypeDef &_fanTimer;
-    bool _enabled = false;
-    float _fanDutyPercent = 100.0f;
+    float _fanDutyPercent = StartupFanDutyPercent;
 };
 
 } // namespace ElectronicLoad::PHY

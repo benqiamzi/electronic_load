@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "lib/logic/load_types.hpp"
+
 namespace ElectronicLoad::PHY {
 
 namespace {
@@ -17,16 +19,19 @@ constexpr uint8_t MaskEnableRegister = 0x06;
 constexpr uint8_t AlertLimitRegister = 0x07;
 constexpr uint8_t ManufacturerIdRegister = 0xfe;
 constexpr uint16_t ManufacturerId = 0x5449;
-constexpr uint16_t Configuration = 0x4127;
+// Average 16 shunt/bus pairs at 1.1 ms per conversion (35.2 ms per result).
+constexpr uint16_t Configuration = 0x4527;
 constexpr uint16_t Calibration = 5120;
 // Latch the active-low alert so software can distinguish a genuine INA226
 // shunt-overvoltage event (AFF set) from an electrical glitch on the EXTI line.
 // Reading Mask/Enable clears the latch after diagnostics have captured it.
 constexpr uint16_t ShuntOvervoltageEnable = 0x8001;
-// 2.75 A * 5 mOhm / 2.5 uV per bit = 5500.
-constexpr uint16_t AlertLimit = 5500;
+constexpr float ShuntResistanceOhms = 0.005f;
+constexpr float ShuntVoltageLsbV = 0.0000025f;
+constexpr uint16_t AlertLimit = static_cast<uint16_t>(
+    Logic::DefaultCurrentProtectionA * ShuntResistanceOhms / ShuntVoltageLsbV + 0.5f);
+// The INA226 VBUS pin is connected directly to the load input.
 constexpr float BusVoltageLsbV = 0.00125f;
-constexpr float BusDividerRatio = 2.0f;
 constexpr float CurrentLsbA = 0.0002f;
 constexpr float PowerLsbW = 0.005f;
 constexpr uint32_t I2cTimeoutMs = 10;
@@ -67,10 +72,10 @@ bool Ina226::read(Ina226Readings &readings) {
         return false;
     }
 
-    readings.voltageV = static_cast<float>(busRaw) * BusVoltageLsbV * BusDividerRatio;
+    readings.voltageV = static_cast<float>(busRaw) * BusVoltageLsbV;
     readings.currentA = std::max(0.0f,
         static_cast<float>(static_cast<int16_t>(currentRaw)) * CurrentLsbA);
-    readings.powerW = static_cast<float>(powerRaw) * PowerLsbW * BusDividerRatio;
+    readings.powerW = static_cast<float>(powerRaw) * PowerLsbW;
     return true;
 }
 
