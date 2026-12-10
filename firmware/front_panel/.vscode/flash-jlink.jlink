@@ -1,0 +1,6 @@
+r
+halt
+loadfile "build/Debug/USB_PD_Tester_FrontPanel_P1.hex"
+r
+go
+exit
