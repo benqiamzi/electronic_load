@@ -33,6 +33,7 @@
 #include "lib/app/app.h"
 #include "lib/phy/bsp_board.h"
 #include "lib/phy/buzzer.h"
+#include "lib/phy/encoder.h"
 #include "lib/phy/bsp_uart.h"
 
 void Error_Handler(void)
@@ -63,7 +64,7 @@ int main(void)
         Error_Handler();
     }
 
-    if (!BSP_Buzzer_Init() || BSP_UART1_Init() != HAL_OK)
+    if (!BSP_Buzzer_Init() || !BSP_Encoder_Init() || BSP_UART1_Init() != HAL_OK)
     {
         Error_Handler();
     }

@@ -31,6 +31,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "py32f0xx_it.h"
+#include "lib/phy/encoder.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* Private typedef -----------------------------------------------------------*/
@@ -89,5 +90,10 @@ void SysTick_Handler(void)
 /* For the available peripheral interrupt handler names,                      */
 /* please refer to the startup file.                                          */
 /******************************************************************************/
+
+void EXTI4_15_IRQHandler(void)
+{
+    BSP_Encoder_EXTI_IRQHandler();
+}
 
 /************************ (C) COPYRIGHT Puya *****END OF FILE******************/

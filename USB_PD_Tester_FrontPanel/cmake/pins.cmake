@@ -46,8 +46,8 @@ board_pin(KEY_COL2             A 10)
 board_pin(KEY_COL3             A  9)
 
 # EC11 rotary encoder and push switch.
-board_pin(ENC_A                B  4)
-board_pin(ENC_B                B  5)
+board_pin(ENC_A                B  4 GPIO_AF1_TIM3)
+board_pin(ENC_B                B  5 GPIO_AF1_TIM3)
 board_pin(ENC_SW               A 15)
 
 # Reserved interfaces. ADC_IN8 and ADC_IN9 are the PCB net names.
