@@ -1,10 +1,11 @@
 #include "app.h"
+#include "py32f0xx_hal.h"
 
 #include "lib/phy/bsp_board.h"
 #include "lib/phy/buzzer.h"
 #include "lib/phy/encoder.h"
 #include "lib/logic/encoder_logic.h"
-#include "lib/phy/bsp_uart.h"
+#include "lib/transport/uart1_transport.h"
 
 static EncoderLogic encoder;
 static uint32_t last_encoder_sample;
@@ -20,31 +21,13 @@ static void App_SampleEncoder(uint32_t now)
     }
 }
 
-static void App_PrintBootInfo(SystemClockSource clock_source)
-{
-    BSP_UART1_WriteString("\r\nUSB-PD Tester - Front Panel\r\n");
-    BSP_UART1_WriteString("Firmware stage: P1 minimum system\r\n");
-
-    if (clock_source == SYSTEM_CLOCK_HSE_12MHZ)
-    {
-        BSP_UART1_WriteString("System clock: HSE 12 MHz\r\n");
-    }
-    else
-    {
-        BSP_UART1_WriteString("System clock: HSI 8 MHz (HSE fallback)\r\n");
-    }
-
-    BSP_UART1_WriteString("UART1: 115200 8N1\r\n");
-    BSP_UART1_WriteString("P1 ready: GPIO + SysTick + UART1\r\n");
-}
-
 _Noreturn void App_Run(SystemClockSource clock_source)
 {
     uint32_t last_led_tick;
     uint8_t led_index = (uint8_t)BSP_LED_1;
 
     BSP_Buzzer_Set(false);
-    App_PrintBootInfo(clock_source);
+    (void)clock_source;
 
     BSP_LED_AllOff();
     BSP_LED_Set(BSP_LED_0, true);
@@ -57,6 +40,7 @@ _Noreturn void App_Run(SystemClockSource clock_source)
     {
         uint32_t now = HAL_GetTick();
         BSP_Buzzer_Process(now);
+        TRANSPORT_UART1_Process(now);
         App_SampleEncoder(now);
         EncoderEvent event;
         while (EncoderLogic_GetEvent(&encoder, &event))

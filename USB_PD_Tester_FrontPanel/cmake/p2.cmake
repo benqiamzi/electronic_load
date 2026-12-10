@@ -25,3 +25,4 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE
     P2_ENCODER_FILTER=${P2_ENCODER_FILTER}
 )
 target_sources(${PROJECT_NAME} PRIVATE lib/phy/encoder.c lib/logic/encoder_logic.c)
+target_sources(${PROJECT_NAME} PRIVATE lib/transport/uart1_transport.c)

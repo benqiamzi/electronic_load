@@ -32,6 +32,7 @@
 #include "main.h"
 #include "py32f0xx_it.h"
 #include "lib/phy/encoder.h"
+#include "lib/phy/bsp_uart.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* Private typedef -----------------------------------------------------------*/
@@ -94,6 +95,21 @@ void SysTick_Handler(void)
 void EXTI4_15_IRQHandler(void)
 {
     BSP_Encoder_EXTI_IRQHandler();
+}
+
+void DMA1_Channel1_IRQHandler(void)
+{
+    BSP_UART1_RxDMA_IRQHandler();
+}
+
+void DMA1_Channel2_3_IRQHandler(void)
+{
+    BSP_UART1_TxDMA_IRQHandler();
+}
+
+void USART1_IRQHandler(void)
+{
+    BSP_UART1_IRQHandler();
 }
 
 /************************ (C) COPYRIGHT Puya *****END OF FILE******************/
