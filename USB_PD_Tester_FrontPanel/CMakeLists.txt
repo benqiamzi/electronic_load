@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(USB_PD_Tester_FrontPanel_P1 LANGUAGES C ASM)
+project(USB_PD_Tester_FrontPanel LANGUAGES C ASM)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -30,6 +30,7 @@ set(bin_image "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.bin")
 set(map_file "${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.map")
 
 add_subdirectory(cmake/py32)
+include(cmake/p2.cmake)
 
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     BYPRODUCTS "${hex_image}" "${bin_image}" "${map_file}"

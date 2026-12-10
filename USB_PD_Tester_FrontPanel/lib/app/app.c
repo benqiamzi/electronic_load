@@ -1,6 +1,7 @@
 #include "app.h"
 
 #include "lib/phy/bsp_board.h"
+#include "lib/phy/buzzer.h"
 #include "lib/phy/bsp_uart.h"
 
 static void App_PrintBootInfo(SystemClockSource clock_source)
@@ -36,6 +37,7 @@ _Noreturn void App_Run(SystemClockSource clock_source)
     while (1)
     {
         uint32_t now = HAL_GetTick();
+        BSP_Buzzer_Process(now);
 
         if ((uint32_t)(now - last_led_tick) >= 300U)
         {

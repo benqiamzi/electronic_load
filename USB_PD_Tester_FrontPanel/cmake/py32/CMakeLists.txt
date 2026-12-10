@@ -23,6 +23,7 @@ target_sources(${PROJECT_NAME} PRIVATE
     "${hal_dir}/Src/py32f0xx_hal_pwr.c"
     "${hal_dir}/Src/py32f0xx_hal_rcc.c"
     "${hal_dir}/Src/py32f0xx_hal_rcc_ex.c"
+    "${hal_dir}/Src/py32f0xx_hal_tim.c"
     "${hal_dir}/Src/py32f0xx_hal_uart.c"
 )
 

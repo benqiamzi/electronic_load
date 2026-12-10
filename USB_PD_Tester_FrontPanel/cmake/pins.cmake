@@ -24,7 +24,7 @@ endfunction()
 board_pin(LED0                 A  1)
 board_pin(LED1                 A  0)
 board_pin(LED2                 F  3)
-board_pin(BUZZER_PWM           B  8)
+board_pin(BUZZER_PWM           B  8 GPIO_AF2_TIM16)
 
 # Main controller and serial display.
 board_pin(UART1_TX             A  2 GPIO_AF1_USART1)

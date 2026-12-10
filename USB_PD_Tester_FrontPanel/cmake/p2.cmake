@@ -1,0 +1,10 @@
+set(P2_BUZZER_MODE "DISABLED" CACHE STRING "Front panel buzzer mode: DISABLED, PASSIVE, or ACTIVE")
+set_property(CACHE P2_BUZZER_MODE PROPERTY STRINGS DISABLED PASSIVE ACTIVE)
+set(buzzer_modes DISABLED PASSIVE ACTIVE)
+list(FIND buzzer_modes "${P2_BUZZER_MODE}" buzzer_mode)
+if(buzzer_mode EQUAL -1)
+    message(FATAL_ERROR "P2_BUZZER_MODE must be DISABLED, PASSIVE, or ACTIVE")
+endif()
+
+target_compile_definitions(${PROJECT_NAME} PRIVATE P2_BUZZER_MODE=${buzzer_mode})
+target_sources(${PROJECT_NAME} PRIVATE lib/phy/buzzer.c)
