@@ -24,7 +24,7 @@ The pin map is frozen to `SCH_Schematic3_2026-12-10.pdf`. See [docs/PINMAP.md](d
 - TIM3 quadrature input and EXTI15 button with debounce, click, and long press.
 - USART1 circular RX DMA, queued normal TX DMA, counters, and recovery.
 - Binary P2 bring-up protocol with CRC, ACK/NACK and encoder events. See [P2 protocol](docs/P2_PROTOCOL.md).
-- The LED chase provides a visual heartbeat.
+- The middle LED turns on at boot. Each clockwise detent moves the lit LED one position left. Counterclockwise moves it right, and the selection wraps around at both ends.
 
 The fitted 5 V active buzzer uses timed GPIO switching. The firmware boots with the output low. See [P2 resources](docs/P2_RESOURCES.md) for AF, IRQ, and DMA assignments. The command set is a bring-up draft for coordination with the main controller.
 
@@ -108,7 +108,7 @@ USB_PD_Tester_FrontPanel/
 │   ├── Inc/                    # HAL configuration and core headers
 │   └── Src/                    # Initialization, clock, and interrupts
 ├── lib/
-│   ├── app/                    # P1 boot log and LED sequence
+│   ├── app/                    # P2 commands and encoder-controlled LEDs
 │   ├── logic/                  # Encoder detents and button events
 │   ├── phy/                    # GPIO, TIM, EXTI and USART1/DMA
 │   ├── proto/                  # P2 frame encoding and decoding

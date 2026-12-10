@@ -14,6 +14,7 @@ static EncoderLogic encoder;
 static P2Parser parser;
 static uint32_t last_encoder_sample;
 static uint32_t detent_position;
+static const BSP_LED_Id leds_left_to_right[BSP_LED_COUNT] = {BSP_LED_0, BSP_LED_1, BSP_LED_2};
 
 static void SendFrame(uint8_t command, const uint8_t *data, uint8_t size)
 {
@@ -164,7 +165,7 @@ static void ProcessSerial(uint32_t now, SystemClockSource clock)
     }
 }
 
-static void ProcessEncoder(uint32_t now)
+static void ProcessEncoder(uint32_t now, unsigned *led_index)
 {
     if (now == last_encoder_sample)
     {
@@ -175,6 +176,7 @@ static void ProcessEncoder(uint32_t now)
     const bool edge = BSP_Encoder_TakeFallingEdge(&edge_tick);
     EncoderLogic_Process(&encoder, now, BSP_Encoder_Count(), BSP_Encoder_ButtonPressed(), edge, edge_tick);
 
+    unsigned next_led = *led_index;
     EncoderEvent event;
     while (EncoderLogic_GetEvent(&encoder, &event))
     {
@@ -182,9 +184,11 @@ static void ProcessEncoder(uint32_t now)
         {
             case ENCODER_EVENT_CW:
                 detent_position += event.steps;
+                next_led = (next_led + BSP_LED_COUNT - event.steps % BSP_LED_COUNT) % BSP_LED_COUNT;
                 break;
             case ENCODER_EVENT_CCW:
                 detent_position -= event.steps;
+                next_led = (next_led + event.steps) % BSP_LED_COUNT;
                 break;
             case ENCODER_EVENT_CLICK:
                 (void)BSP_Buzzer_Beep(3000U, 50U, 35U);
@@ -204,6 +208,13 @@ static void ProcessEncoder(uint32_t now)
             SendFrame(P2_EVENT_INPUT, payload, sizeof(payload));
         }
     }
+
+    if (next_led != *led_index)
+    {
+        BSP_LED_Set(leds_left_to_right[*led_index], false);
+        BSP_LED_Set(leds_left_to_right[next_led], true);
+        *led_index = next_led;
+    }
 }
 
 static void WriteBootLog(SystemClockSource clock)
@@ -216,15 +227,14 @@ static void WriteBootLog(SystemClockSource clock)
 
 _Noreturn void App_Run(SystemClockSource clock_source)
 {
-    uint32_t last_led_tick = HAL_GetTick();
-    uint32_t last_serial_tick = last_led_tick;
-    uint8_t led_index = (uint8_t)BSP_LED_1;
+    uint32_t last_serial_tick = HAL_GetTick();
+    unsigned led_index = 1U;
     EncoderLogic_Init(&encoder, BSP_Encoder_Count(), P2_ENCODER_COUNTS_PER_DETENT,
-                      P2_ENCODER_DIRECTION, last_led_tick);
-    last_encoder_sample = last_led_tick;
+                      P2_ENCODER_DIRECTION, last_serial_tick);
+    last_encoder_sample = last_serial_tick;
 
     BSP_LED_AllOff();
-    BSP_LED_Set(BSP_LED_0, true);
+    BSP_LED_Set(leds_left_to_right[led_index], true);
     if (P2_ASCII_BOOT_LOG)
     {
         WriteBootLog(clock_source);
@@ -241,15 +251,7 @@ _Noreturn void App_Run(SystemClockSource clock_source)
             last_serial_tick = now;
             ProcessSerial(now, clock_source);
         }
-        ProcessEncoder(now);
+        ProcessEncoder(now, &led_index);
         BSP_Buzzer_Process(now);
-
-        if (now - last_led_tick >= 300U)
-        {
-            last_led_tick = now;
-            BSP_LED_AllOff();
-            BSP_LED_Set((BSP_LED_Id)led_index, true);
-            led_index = (uint8_t)((led_index + 1U) % BSP_LED_COUNT);
-        }
     }
 }
