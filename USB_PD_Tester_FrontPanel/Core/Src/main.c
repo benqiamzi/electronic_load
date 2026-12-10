@@ -38,14 +38,20 @@
 
 void Error_Handler(void)
 {
-    BSP_Buzzer_Set(false);
-
+    BSP_Buzzer_Stop();
+    BSP_LED_AllOff();
+    uint32_t previous = HAL_GetTick();
+    bool on = false;
     while (1)
     {
-        BSP_LED_AllOff();
-        HAL_Delay(150U);
-        BSP_LED_Set(BSP_LED_0, true);
-        HAL_Delay(150U);
+        const uint32_t now = HAL_GetTick();
+        if (now - previous >= 150U)
+        {
+            previous = now;
+            on = !on;
+            BSP_LED_Set(BSP_LED_0, on);
+        }
+        __WFI();
     }
 }
 

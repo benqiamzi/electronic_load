@@ -2,7 +2,7 @@
   "version": "2.0.0",
   "tasks": [
     {
-      "label": "P1: Bootstrap Puya SDK",
+      "label": "P2: Bootstrap Puya SDK",
       "type": "shell",
       "command": "powershell",
       "args": [
@@ -15,7 +15,7 @@
       "problemMatcher": []
     },
     {
-      "label": "P1: Configure Debug",
+      "label": "P2: Configure Debug",
       "type": "process",
       "command": "cmake",
       "args": [
@@ -28,7 +28,7 @@
       "problemMatcher": []
     },
     {
-      "label": "P1: Build Debug",
+      "label": "P2: Build Debug",
       "type": "process",
       "command": "cmake",
       "args": [
@@ -39,7 +39,7 @@
       "options": {
         "cwd": "${workspaceFolder}"
       },
-      "dependsOn": "P1: Configure Debug",
+      "dependsOn": "P2: Configure Debug",
       "problemMatcher": [
         "$gcc"
       ],
@@ -49,7 +49,7 @@
       }
     },
     {
-      "label": "P1: Configure Release",
+      "label": "P2: Configure Release",
       "type": "process",
       "command": "cmake",
       "args": [
@@ -62,7 +62,7 @@
       "problemMatcher": []
     },
     {
-      "label": "P1: Build Release",
+      "label": "P2: Build Release",
       "type": "process",
       "command": "cmake",
       "args": [
@@ -73,7 +73,7 @@
       "options": {
         "cwd": "${workspaceFolder}"
       },
-      "dependsOn": "P1: Configure Release",
+      "dependsOn": "P2: Configure Release",
       "problemMatcher": [
         "$gcc"
       ],
@@ -84,11 +84,11 @@
     },
     {
       "type": "process",
-      "label": "P1: pyocd download",
+      "label": "P2: pyocd download",
       "command": "pyocd",
       "args": [
         "load",
-        "build/Debug/USB_PD_Tester_FrontPanel_P1.elf",
+        "build/Debug/USB_PD_Tester_FrontPanel.elf",
         "--target=PY32F030x8",
         "--frequency=1000000",
         "--pack=${env:PYSDEPATH}\\packs\\PY32F0xx_DFP.pack"
@@ -96,14 +96,14 @@
       "problemMatcher": [
         "$gcc"
       ],
-      "dependsOn": "P1: Build Debug",
+      "dependsOn": "P2: Build Debug",
       "options": {
         "cwd": "${workspaceFolder}"
       }
     },
     {
       "type": "process",
-      "label": "P1: openocd download",
+      "label": "P2: openocd download",
       "command": "openocd",
       "args": [
         "-f",
@@ -111,19 +111,19 @@
         "-f",
         "target/py32f030.cfg",
         "-c",
-        "program build/Debug/USB_PD_Tester_FrontPanel_P1.elf verify reset exit"
+        "program build/Debug/USB_PD_Tester_FrontPanel.elf verify reset exit"
       ],
       "problemMatcher": [
         "$gcc"
       ],
-      "dependsOn": "P1: Build Debug",
+      "dependsOn": "P2: Build Debug",
       "options": {
         "cwd": "${workspaceFolder}"
       }
     },
     {
       "type": "process",
-      "label": "P1: jlink download",
+      "label": "P2: jlink download",
       "command": "JLink.exe",
       "args": [
         "-device",
@@ -140,7 +140,7 @@
       "problemMatcher": [
         "$gcc"
       ],
-      "dependsOn": "P1: Build Debug",
+      "dependsOn": "P2: Build Debug",
       "options": {
         "cwd": "${workspaceFolder}"
       }

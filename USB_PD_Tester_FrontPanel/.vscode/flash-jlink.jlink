@@ -1,6 +1,6 @@
 r
 halt
-loadfile "build/Debug/USB_PD_Tester_FrontPanel_P1.hex"
+loadfile "build/Debug/USB_PD_Tester_FrontPanel.hex"
 r
 go
 exit

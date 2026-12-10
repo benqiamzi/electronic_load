@@ -17,7 +17,7 @@ bool BSP_Encoder_Init(void)
     GPIO_InitTypeDef gpio = {
         .Pin = ENC_A_Pin,
         .Mode = GPIO_MODE_AF_PP,
-        .Pull = GPIO_NOPULL,
+        .Pull = GPIO_PULLUP,
         .Speed = GPIO_SPEED_FREQ_LOW,
         .Alternate = ENC_A_AF,
     };
@@ -49,6 +49,7 @@ bool BSP_Encoder_Init(void)
 
     gpio.Pin = ENC_SW_Pin;
     gpio.Mode = GPIO_MODE_IT_FALLING;
+    gpio.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(ENC_SW_GPIO_Port, &gpio);
     __HAL_GPIO_EXTI_CLEAR_IT(ENC_SW_Pin);
     HAL_NVIC_SetPriority(EXTI4_15_IRQn, 2U, 0U);

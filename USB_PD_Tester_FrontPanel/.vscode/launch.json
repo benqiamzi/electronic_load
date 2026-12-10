@@ -3,7 +3,7 @@
   "configurations": [
     {
       "cwd": "${workspaceFolder}",
-      "executable": "${workspaceFolder}/build/Debug/USB_PD_Tester_FrontPanel_P1.elf",
+      "executable": "${workspaceFolder}/build/Debug/USB_PD_Tester_FrontPanel.elf",
       "name": "pyocd",
       "request": "launch",
       "type": "cortex-debug",
@@ -13,7 +13,7 @@
       "servertype": "pyocd",
       "cmsisPack": "${env:PYSDEPATH}\\packs\\PY32F0xx_DFP.pack",
       "svdFile": "${env:PYSDEPATH}\\svd\\PY32F030xx.svd",
-      "preLaunchTask": "P1: Build Debug"
+      "preLaunchTask": "P2: Build Debug"
     },
     {
       "cwd": "${workspaceFolder}",
@@ -21,7 +21,7 @@
       "request": "launch",
       "name": "openocd",
       "servertype": "openocd",
-      "executable": "${workspaceFolder}/build/Debug/USB_PD_Tester_FrontPanel_P1.elf",
+      "executable": "${workspaceFolder}/build/Debug/USB_PD_Tester_FrontPanel.elf",
       "runToEntryPoint": "main",
       "configFiles": [
         "interface/cmsis-dap.cfg",
@@ -29,7 +29,7 @@
       ],
       "toolchainPrefix": "arm-none-eabi",
       "svdFile": "${env:PYSDEPATH}\\svd\\PY32F030xx.svd",
-      "preLaunchTask": "P1: Build Debug"
+      "preLaunchTask": "P2: Build Debug"
     },
     {
       "cwd": "${workspaceFolder}",
@@ -38,12 +38,12 @@
       "name": "jlink",
       "servertype": "jlink",
       "interface": "swd",
-      "executable": "${workspaceFolder}/build/Debug/USB_PD_Tester_FrontPanel_P1.elf",
+      "executable": "${workspaceFolder}/build/Debug/USB_PD_Tester_FrontPanel.elf",
       "runToEntryPoint": "main",
       "device": "PY32F030x8",
       "toolchainPrefix": "arm-none-eabi",
       "svdFile": "${env:PYSDEPATH}\\svd\\PY32F030xx.svd",
-      "preLaunchTask": "P1: Build Debug"
+      "preLaunchTask": "P2: Build Debug"
     }
   ]
 }

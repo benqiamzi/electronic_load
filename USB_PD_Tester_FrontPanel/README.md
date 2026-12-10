@@ -1,4 +1,4 @@
-# USB-PD Tester — Front Panel Firmware (P1)
+# USB-PD Tester — Front Panel Firmware (P2)
 
 Firmware for the PY32F030K28U6 front panel of the electronic load. This module has its own Arm GNU GCC / CMake / Ninja build and SWD image. See the [main-controller firmware](../firmware/README.md) for the STM32F411 build and USB CDC commands.
 
@@ -11,24 +11,22 @@ Firmware for the PY32F030K28U6 front panel of the electronic load. This module h
 | Flash | 64 KiB |
 | SRAM | 8 KiB |
 | HSE crystal | 12 MHz, PF0/PF1 |
-| P1 system clock | HSE direct at 12 MHz |
+| System clock | HSE direct at 12 MHz |
 | Fallback clock | HSI at 8 MHz |
 | Debug | SWD, PA13/PA14, NRST PF2 |
 | UART1 | PA2 TX / PA3 RX, 115200 8N1 |
 
 The pin map is frozen to `SCH_Schematic3_2026-12-10.pdf`. See [docs/PINMAP.md](docs/PINMAP.md).
 
-## 2. P1 functionality
+## 2. P2 functionality
 
-- Puya GCC startup file and template `system_py32f0xx.c`.
-- Linker script configured for 64 KiB Flash and 8 KiB SRAM.
-- HAL initialization and 1 ms SysTick time base.
-- GPIO initialization for LED0/LED1/LED2 and buzzer output.
-- LED0 -> LED1 -> LED2 running-light test (approximately 300 ms per step).
-- UART1 boot log at 115200 8N1.
-- HSE startup fallback to HSI if the 12 MHz crystal does not start.
+- TIM16 PWM and foreground timeout for buzzer playback.
+- TIM3 quadrature input and EXTI15 button with debounce, click, and long press.
+- USART1 circular RX DMA, queued normal TX DMA, counters, and recovery.
+- Binary P2 bring-up protocol with CRC, ACK/NACK and encoder events. See [P2 protocol](docs/P2_PROTOCOL.md).
+- The LED chase provides a visual heartbeat.
 
-P1 intentionally does not initialize the keypad, encoder, UART2 display, I2C, ADC or external interrupt pins. Those are reserved for later phases.
+The fitted 5 V active buzzer uses timed GPIO switching. The firmware boots with the output low. See [P2 resources](docs/P2_RESOURCES.md) for AF, IRQ, and DMA assignments. The command set is a bring-up draft for coordination with the main controller.
 
 ## 3. Prerequisites
 
@@ -77,18 +75,18 @@ cmake --build --preset Release
 Build outputs are written to `build/Debug/` or `build/Release/`.
 
 Expected outputs:
-- `USB_PD_Tester_FrontPanel_P1.elf`
-- `USB_PD_Tester_FrontPanel_P1.hex`
-- `USB_PD_Tester_FrontPanel_P1.bin`
-- `USB_PD_Tester_FrontPanel_P1.map`
+- `USB_PD_Tester_FrontPanel.elf`
+- `USB_PD_Tester_FrontPanel.hex`
+- `USB_PD_Tester_FrontPanel.bin`
+- `USB_PD_Tester_FrontPanel.map`
 
 ## 6. VS Code workflow
 
-Open `USB_PD_Tester_FrontPanel` in VS Code. Run **P1: Build Debug** or **P1: Build Release** to configure and build the selected CMake preset. The programming tasks build and use the `Debug` image. For DAPLink, use **P1: openocd download** with the Puya OpenOCD installation on `PATH`. To program the `Release` image, select its HEX file in your SWD programmer.
+Open `USB_PD_Tester_FrontPanel` in VS Code. Run **P2: Build Debug** or **P2: Build Release** to configure and build the selected CMake preset. The programming tasks build and use the `Debug` image. For DAPLink, use **P2: openocd download** with the Puya OpenOCD installation on `PATH`. To program the `Release` image, select its HEX file in your SWD programmer.
 
 ## 7. Hardware test
 
-See [docs/P1_ACCEPTANCE.md](docs/P1_ACCEPTANCE.md) for the full bring-up checklist.
+See [P2 test record](docs/P2_TEST_RECORD.md) for software results and the board acceptance checklist.
 
 UART1 is available at CN1:
 - Pin 2 = PA2 / UART1_TX
@@ -99,7 +97,7 @@ Use a 3.3 V USB-UART adapter, 115200 8N1, with TX/RX crossed. Do not connect ada
 
 ## 8. Clock design note
 
-P1 uses the 12 MHz crystal directly as SYSCLK; PLL is disabled. This keeps initial clock bring-up simple. The PY32F030 supports a higher maximum system clock, but increasing it is deferred until the first PCB has passed clock, UART and GPIO verification.
+The direct system clock is 12 MHz HSE with an 8 MHz HSI fallback. The PLL stays disabled. This keeps initial clock bring-up simple. The PY32F030 supports a higher maximum system clock, but increasing it is deferred until the first PCB has passed clock, UART and GPIO verification.
 
 ## 9. Directory structure
 
@@ -111,7 +109,10 @@ USB_PD_Tester_FrontPanel/
 │   └── Src/                    # Initialization, clock, and interrupts
 ├── lib/
 │   ├── app/                    # P1 boot log and LED sequence
-│   └── phy/                    # Board GPIO and UART1
+│   ├── logic/                  # Encoder detents and button events
+│   ├── phy/                    # GPIO, TIM, EXTI and USART1/DMA
+│   ├── proto/                  # P2 frame encoding and decoding
+│   └── transport/              # RX ring, TX queue and recovery
 ├── cmake/                      # Toolchain, PY32 sources, and pins.cmake
 ├── docs/
 ├── scripts/
@@ -123,9 +124,13 @@ USB_PD_Tester_FrontPanel/
 └── README.md
 ```
 
-## 10. Next development phase
+## 10. P2 build settings
 
-After P1 passes on the fabricated board, P2 should add:
-- 4x4 matrix keypad scan state machine and debounce.
-- EC11 quadrature decoding and push-button debounce.
-- A common event interface so UI logic is independent of GPIO details.
+- `P2_BUZZER_MODE` is `DISABLED`, `PASSIVE` or `ACTIVE`. The default is `ACTIVE` for the confirmed 5 V active part.
+- `P2_ENCODER_COUNTS_PER_DETENT` defaults to 4 based on the fitted encoder. Use 0 for raw-count-only mode. `P2_ENCODER_DIRECTION` defaults to -1 to map decreasing TIM3 counts to clockwise rotation. `P2_ENCODER_FILTER` sets the TIM3 input filter.
+- `P2_ASCII_BOOT_LOG` defaults to OFF. ON builds the startup diagnostic mode with binary command processing disabled.
+
+```bash
+cmake --preset Debug -B build/p2-passive -DP2_BUZZER_MODE=PASSIVE
+cmake --build build/p2-passive
+```

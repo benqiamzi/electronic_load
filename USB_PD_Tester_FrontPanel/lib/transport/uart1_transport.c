@@ -18,6 +18,7 @@ static volatile bool tx_complete;
 static volatile Uart1TransportStats stats;
 
 static uint32_t consumed;
+static uint32_t readable;
 static uint32_t tx_head;
 static uint32_t tx_tail;
 static uint16_t tx_in_flight;
@@ -44,8 +45,11 @@ static void SampleRx(void)
 static bool StartRx(void)
 {
     const uint32_t mask = IRQ_Save();
+    // A new DMA transfer writes to buffer index zero. Reset both cursors.
     last_position = 0U;
-    consumed = produced;
+    produced = 0U;
+    consumed = 0U;
+    readable = 0U;
     rx_running = BSP_UART1_StartRx(rx_buffer, RX_SIZE);
     const bool ok = rx_running;
     IRQ_Restore(mask);
@@ -106,6 +110,7 @@ static bool DiscardOnGap(uint32_t start)
         stats.rx_overflow++;
     }
     consumed = produced;
+    readable = produced;
     rx_gap = false;
     return true;
 }
@@ -116,7 +121,10 @@ uint16_t TRANSPORT_UART1_Read(uint8_t *data, uint16_t limit, bool *discontinuity
     SampleRx();
     const uint32_t start = consumed;
     *discontinuity = DiscardOnGap(start);
-    const uint32_t available = produced - consumed;
+    // Tight polling of the DMA write position caused occasional corrupt reads
+    // on the board. Consume the previous snapshot from the 1 ms caller.
+    const uint32_t available = readable - consumed;
+    readable = produced;
     IRQ_Restore(mask);
     if (*discontinuity)
     {
@@ -130,16 +138,28 @@ uint16_t TRANSPORT_UART1_Read(uint8_t *data, uint16_t limit, bool *discontinuity
         data[i] = source[(start + i) & (RX_SIZE - 1U)];
     }
 
+    // Verify the copied bytes against SRAM before committing the cursor. A
+    // transient read can be retried on the next tick while DMA stays active.
+    bool consistent = true;
+    for (uint16_t i = 0; i < count; i++)
+    {
+        if (data[i] != source[(start + i) & (RX_SIZE - 1U)])
+        {
+            consistent = false;
+            break;
+        }
+    }
+
     // DMA runs during the copy. Discard these bytes if it passed the original consumer.
     mask = IRQ_Save();
     SampleRx();
     *discontinuity = DiscardOnGap(start);
-    if (!*discontinuity)
+    if (!*discontinuity && consistent)
     {
         consumed = start + count;
     }
     IRQ_Restore(mask);
-    return *discontinuity ? 0U : count;
+    return *discontinuity || !consistent ? 0U : count;
 }
 
 bool TRANSPORT_UART1_Send(const uint8_t *data, uint16_t size)
