@@ -1,0 +1,149 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "P1: Bootstrap Puya SDK",
+      "type": "shell",
+      "command": "powershell",
+      "args": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/bootstrap.ps1"
+      ],
+      "problemMatcher": []
+    },
+    {
+      "label": "P1: Configure Debug",
+      "type": "process",
+      "command": "cmake",
+      "args": [
+        "--preset",
+        "Debug"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "P1: Build Debug",
+      "type": "process",
+      "command": "cmake",
+      "args": [
+        "--build",
+        "--preset",
+        "Debug"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "dependsOn": "P1: Configure Debug",
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      }
+    },
+    {
+      "label": "P1: Configure Release",
+      "type": "process",
+      "command": "cmake",
+      "args": [
+        "--preset",
+        "Release"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "P1: Build Release",
+      "type": "process",
+      "command": "cmake",
+      "args": [
+        "--build",
+        "--preset",
+        "Release"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "dependsOn": "P1: Configure Release",
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "group": {
+        "kind": "build",
+        "isDefault": false
+      }
+    },
+    {
+      "type": "process",
+      "label": "P1: pyocd download",
+      "command": "pyocd",
+      "args": [
+        "load",
+        "build/Debug/USB_PD_Tester_FrontPanel_P1.elf",
+        "--target=PY32F030x8",
+        "--frequency=1000000",
+        "--pack=${env:PYSDEPATH}\\packs\\PY32F0xx_DFP.pack"
+      ],
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "dependsOn": "P1: Build Debug",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      }
+    },
+    {
+      "type": "process",
+      "label": "P1: openocd download",
+      "command": "openocd",
+      "args": [
+        "-f",
+        "interface/cmsis-dap.cfg",
+        "-f",
+        "target/py32f030.cfg",
+        "-c",
+        "program build/Debug/USB_PD_Tester_FrontPanel_P1.elf verify reset exit"
+      ],
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "dependsOn": "P1: Build Debug",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      }
+    },
+    {
+      "type": "process",
+      "label": "P1: jlink download",
+      "command": "JLink.exe",
+      "args": [
+        "-device",
+        "PY32F030x8",
+        "-if",
+        "SWD",
+        "-speed",
+        "4000",
+        "-autoconnect",
+        "1",
+        "-CommanderScript",
+        ".vscode/flash-jlink.jlink"
+      ],
+      "problemMatcher": [
+        "$gcc"
+      ],
+      "dependsOn": "P1: Build Debug",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      }
+    }
+  ]
+}
