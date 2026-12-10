@@ -1,6 +1,6 @@
 # USB-PD Tester — Front Panel Firmware (P1)
 
-Firmware for the PY32F030K28U6 front panel of the electronic load. This module has its own Arm GNU GCC / CMake / Ninja build and SWD image. See the [main-controller firmware](../README.md) for the STM32F411 build and USB CDC commands.
+Firmware for the PY32F030K28U6 front panel of the electronic load. This module has its own Arm GNU GCC / CMake / Ninja build and SWD image. See the [main-controller firmware](../firmware/README.md) for the STM32F411 build and USB CDC commands.
 
 ## 1. Target hardware
 
@@ -42,11 +42,11 @@ Install and add these tools to `PATH`:
 
 ## 4. Get the Puya SDK
 
-From `firmware/front_panel`, use a bootstrap script to fetch the Puya HAL and CMSIS revision recorded in `sdk.lock` into `vendor/`. This is the reproducible build path for a fresh checkout. An existing local `Drivers/` tree remains supported for board development and takes precedence when present. Both dependency directories are ignored by Git.
+From `USB_PD_Tester_FrontPanel`, use a bootstrap script to fetch the Puya HAL and CMSIS revision recorded in `sdk.lock` into `vendor/`. This is the reproducible build path for a fresh checkout. An existing local `Drivers/` tree remains supported for board development and takes precedence when present. Both dependency directories are ignored by Git.
 
 ```powershell
 # Windows PowerShell
-.\scripts\bootstrap.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap.ps1
 ```
 
 ```bash
@@ -60,7 +60,7 @@ The pinned SDK supplies HAL and CMSIS headers and sources. The module tracks its
 
 ## 5. Build
 
-From `firmware/front_panel`, configure and build `Debug`.
+From `USB_PD_Tester_FrontPanel`, configure and build `Debug`.
 
 ```bash
 cmake --preset Debug
@@ -84,7 +84,7 @@ Expected outputs:
 
 ## 6. VS Code workflow
 
-Open `firmware/front_panel` in VS Code. Run **P1: Build Debug** or **P1: Build Release** to configure and build the selected CMake preset. The programming tasks build and use the `Debug` image. For DAPLink, use **P1: openocd download** with the Puya OpenOCD installation on `PATH`. To program the `Release` image, select its HEX file in your SWD programmer.
+Open `USB_PD_Tester_FrontPanel` in VS Code. Run **P1: Build Debug** or **P1: Build Release** to configure and build the selected CMake preset. The programming tasks build and use the `Debug` image. For DAPLink, use **P1: openocd download** with the Puya OpenOCD installation on `PATH`. To program the `Release` image, select its HEX file in your SWD programmer.
 
 ## 7. Hardware test
 
@@ -104,7 +104,7 @@ P1 uses the 12 MHz crystal directly as SYSCLK; PLL is disabled. This keeps initi
 ## 9. Directory structure
 
 ```text
-firmware/front_panel/
+USB_PD_Tester_FrontPanel/
 ├── .vscode/
 ├── Core/
 │   ├── Inc/                    # HAL configuration and core headers

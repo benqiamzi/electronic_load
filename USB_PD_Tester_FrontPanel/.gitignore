@@ -1,5 +1,7 @@
 /build/
 /Drivers/
+/tmp/
+/readme.txt
 /vendor/PY32F0xx_Firmware/
 *.elf
 *.hex
