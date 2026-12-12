@@ -13,9 +13,13 @@ enum
     P2_CMD_PING = 0x01,
     P2_CMD_STATUS = 0x02,
     P2_CMD_BEEP = 0x03,
+    P2_CMD_HMI_TELEMETRY = 0x04,
     P2_ACK = 0x80,
     P2_NACK = 0x81,
-    P2_EVENT_INPUT = 0x90
+    P2_EVENT_INPUT = 0x90,
+    P2_EVENT_KEYPAD = 0x91,
+    P2_KEYPAD_PRESS = 1,
+    P2_KEYPAD_RELEASE = 2
 };
 
 typedef enum

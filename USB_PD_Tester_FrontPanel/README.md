@@ -23,7 +23,8 @@ The pin map is frozen to `SCH_Schematic3_2026-12-10.pdf`. See [docs/PINMAP.md](d
 - TIM16 PWM and foreground timeout for buzzer playback.
 - TIM3 quadrature input and EXTI15 button with debounce, click, and long press.
 - USART1 circular RX DMA, queued normal TX DMA, counters, and recovery.
-- Binary P2 bring-up protocol with CRC, ACK/NACK and encoder events. See [P2 protocol](docs/P2_PROTOCOL.md).
+- 4×4 keypad scanning and debounce with press and release events. SW1 is ROW3/COL3. See the [keypad mapping](docs/PINMAP.md#matrix-keypad).
+- Binary P2 bring-up protocol with CRC, ACK/NACK, encoder events and keypad events. See [P2 protocol](docs/P2_PROTOCOL.md).
 - The middle LED turns on at boot. Each clockwise detent moves the lit LED one position left. Counterclockwise moves it right, and the selection wraps around at both ends.
 
 The fitted 5 V active buzzer uses timed GPIO switching. The firmware boots with the output low. See [P2 resources](docs/P2_RESOURCES.md) for AF, IRQ, and DMA assignments. The command set is a bring-up draft for coordination with the main controller.
@@ -134,3 +135,17 @@ USB_PD_Tester_FrontPanel/
 cmake --preset Debug -B build/p2-passive -DP2_BUZZER_MODE=PASSIVE
 cmake --build build/p2-passive
 ```
+
+## 11. TJC front-panel display
+
+[USB_PD_FrontPanel.HMI](USB_PD_FrontPanel.HMI) targets the `TJC4832T135_011` in 480×320 landscape mode with UTF-8 project encoding. The official editor produces [USB_PD_FrontPanel.tft](USB_PD_FrontPanel.tft) for that model. The bottom tabs switch among three pages. Numeric readings start with placeholders until the controller supplies values.
+
+| Page | Writable text components |
+| --- | --- |
+| `page0` Measurement | `vIn` (V), `iIn` (A), `pIn` (W), `iSet` (A) |
+| `page1` PD status | `pdV` (V), `pdI` (A), `pdW` (include the `W` suffix) |
+| `page2` Protection | `limV` (V), `limI` (A), `limW` (W), `limT` (°C) |
+
+The front panel drives the screen over USART2 on PA4 TX and PA5 RX (AF9, 9600 8N1). It accepts page reports on UART2 and sends `sendme` every 250 ms to detect the flashed protection page, which lacks an automatic page report. It updates only the active page's fields, for example `vIn.txt="20.015"` followed by `FF FF FF`.
+
+The front panel receives a complete display snapshot via [UART1 command 04](docs/P2_PROTOCOL.md#hmi_telemetry). Invalid, stale and over-width readings show dashes. The controller must provide the measured values and validity bits over UART1. The HMI's status badge, protocol label and fault label are part of its page artwork.

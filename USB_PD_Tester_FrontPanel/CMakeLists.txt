@@ -16,8 +16,12 @@ set_target_properties(${PROJECT_NAME} PROPERTIES SUFFIX ".elf")
 
 target_sources(${PROJECT_NAME} PRIVATE
     lib/app/app.c
+    lib/app/hmi.c
+    lib/logic/keypad.c
     lib/phy/bsp_board.c
+    lib/phy/bsp_keypad.c
     lib/phy/bsp_uart.c
+    lib/phy/bsp_uart2.c
 )
 include(cmake/pins.cmake)
 target_include_directories(${PROJECT_NAME} PRIVATE

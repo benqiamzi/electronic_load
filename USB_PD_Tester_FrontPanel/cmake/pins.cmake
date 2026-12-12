@@ -29,11 +29,12 @@ board_pin(BUZZER_PWM           B  8 GPIO_AF2_TIM16)
 # Main controller and serial display.
 board_pin(UART1_TX             A  2 GPIO_AF1_USART1)
 board_pin(UART1_RX             A  3 GPIO_AF1_USART1)
-board_pin(UART2_TX             A  4)
-board_pin(UART2_RX             A  5)
+board_pin(UART2_TX             A  4 GPIO_AF9_USART2)
+board_pin(UART2_RX             A  5 GPIO_AF9_USART2)
 set(board_uart1_instance USART1)
 set(board_uart2_instance USART2)
 set(board_uart1_baudrate 115200U)
+set(board_uart2_baudrate 9600U)
 
 # 4 x 4 matrix keypad.
 board_pin(KEY_ROW0             A  6)

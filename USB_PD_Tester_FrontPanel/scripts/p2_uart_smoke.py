@@ -9,7 +9,7 @@ import serial
 
 SYNC = b"\xaa\x55"
 PING, STATUS = 1, 2
-ACK, NACK, INPUT = 0x80, 0x81, 0x90
+ACK, NACK, INPUT, KEYPAD = 0x80, 0x81, 0x90, 0x91
 
 
 def encode(cmd, data=b""):
@@ -50,7 +50,7 @@ class Link:
             frame = self.extract()
             if frame is None:
                 self.pending.extend(self.port.read(self.port.in_waiting or 1))
-            elif frame[0] != INPUT:
+            elif frame[0] not in (INPUT, KEYPAD):
                 return frame
         raise TimeoutError("No P2 UART1 response")
 

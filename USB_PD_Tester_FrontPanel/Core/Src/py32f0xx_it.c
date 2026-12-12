@@ -33,6 +33,7 @@
 #include "py32f0xx_it.h"
 #include "lib/phy/encoder.h"
 #include "lib/phy/bsp_uart.h"
+#include "lib/phy/bsp_uart2.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* Private typedef -----------------------------------------------------------*/
@@ -110,6 +111,11 @@ void DMA1_Channel2_3_IRQHandler(void)
 void USART1_IRQHandler(void)
 {
     BSP_UART1_IRQHandler();
+}
+
+void USART2_IRQHandler(void)
+{
+    BSP_UART2_IRQHandler();
 }
 
 /************************ (C) COPYRIGHT Puya *****END OF FILE******************/

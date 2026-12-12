@@ -12,8 +12,8 @@ CMake generates `generated/board_pins.h` in the selected build directory.
 | BUZZER_PWM | PB8 | Configured inactive-low | Beeper/PWM |
 | UART1_TX | PA2 | Configured, 115200 8N1 | Main controller TX |
 | UART1_RX | PA3 | Configured, 115200 8N1 | Main controller RX |
-| UART2_TX | PA4 | Reserved | Serial HMI TX |
-| UART2_RX | PA5 | Reserved | Serial HMI RX |
+| UART2_TX | PA4 | Reserved | Serial HMI TX, AF9 |
+| UART2_RX | PA5 | Reserved | Serial HMI RX, AF9 |
 | KEY_ROW0 | PA6 | Reserved | Matrix keypad |
 | KEY_ROW1 | PA7 | Reserved | Matrix keypad |
 | KEY_ROW2 | PB0 | Reserved | Matrix keypad |
@@ -43,3 +43,14 @@ CMake generates `generated/board_pins.h` in the selected build directory.
 - PB8 drives the base of NPN transistor Q8 through a resistor; PB8 high turns the buzzer on. P1 keeps it off.
 - UART1 is 3.3 V logic. Use a 3.3 V USB-UART adapter and common ground.
 - P1 deliberately leaves keypad, encoder, UART2/HMI, I2C, ADC and INT pins unconfigured.
+
+## Matrix keypad
+
+The matrix uses the net numbers below. The driver scans ROW3 through ROW0 and reports the electrical row and column to UART1. The selected row is pulled low through an open-drain output. The other rows are released, and all column inputs use pull-ups. A complete scan takes 8 ms on the normal loop and transitions require a stable 20 ms debounce interval sampled across complete scans. The switch matrix has no isolation diodes, so ambiguous rectangles preserve previously debounced states until the combination clears.
+
+| Physical position | COL3 | COL2 | COL1 | COL0 |
+| --- | --- | --- | --- | --- |
+| ROW3 (top) | SW1 | SW2 | SW3 | SW4 |
+| ROW2 | SW5 | SW6 | SW7 | SW8 |
+| ROW1 | SW9 | SW10 | SW11 | SW12 |
+| ROW0 (bottom) | SW13 | SW14 | SW15 | SW16 |

@@ -1,8 +1,11 @@
 #include "app.h"
+#include "hmi.h"
 #include "py32f0xx_hal.h"
 
 #include "lib/logic/encoder_logic.h"
+#include "lib/logic/keypad.h"
 #include "lib/phy/bsp_board.h"
+#include "lib/phy/bsp_keypad.h"
 #include "lib/phy/buzzer.h"
 #include "lib/phy/encoder.h"
 #include "lib/proto/protocol.h"
@@ -14,16 +17,14 @@ static EncoderLogic encoder;
 static P2Parser parser;
 static uint32_t last_encoder_sample;
 static uint32_t detent_position;
+static uint16_t reported_keys;
 static const BSP_LED_Id leds_left_to_right[BSP_LED_COUNT] = {BSP_LED_0, BSP_LED_1, BSP_LED_2};
 
-static void SendFrame(uint8_t command, const uint8_t *data, uint8_t size)
+static bool SendFrame(uint8_t command, const uint8_t *data, uint8_t size)
 {
     uint8_t encoded[P2_MAX_FRAME];
     const uint16_t length = P2Protocol_Encode(command, data, size, encoded);
-    if (length != 0U)
-    {
-        (void)TRANSPORT_UART1_Send(encoded, length);
-    }
+    return length != 0U && TRANSPORT_UART1_Send(encoded, length);
 }
 
 static void SendNack(uint8_t command, uint8_t reason)
@@ -122,6 +123,21 @@ static void Dispatch(const P2Frame *frame, uint32_t now, SystemClockSource clock
             HandleBeep(frame);
             break;
 
+        case P2_CMD_HMI_TELEMETRY:
+            if (frame->length != HMI_TELEMETRY_SIZE)
+            {
+                SendNack(frame->command, P2_NACK_LENGTH);
+            }
+            else if (!HMI_UpdateTelemetry(frame->data, now))
+            {
+                SendNack(frame->command, P2_NACK_RANGE);
+            }
+            else
+            {
+                SendFrame(P2_ACK, &frame->command, 1U);
+            }
+            break;
+
         default:
             SendNack(frame->command, P2_NACK_UNKNOWN_CMD);
             break;
@@ -162,6 +178,35 @@ static void ProcessSerial(uint32_t now, SystemClockSource clock)
             default:
                 break;
         }
+    }
+}
+
+static void ProcessKeypad(uint32_t now)
+{
+    Keypad_Process(now);
+    if (P2_ASCII_BOOT_LOG)
+    {
+        return;
+    }
+    const uint16_t pressed = Keypad_Pressed();
+    const uint16_t changed = pressed ^ reported_keys;
+    for (unsigned remaining = KEYPAD_KEYS; changed != 0U && remaining > 0U; remaining--)
+    {
+        const unsigned i = remaining - 1U;
+        const uint16_t bit = (uint16_t)(1U << i);
+        if ((changed & bit) == 0U)
+        {
+            continue;
+        }
+        const uint8_t payload[] = {
+            (pressed & bit) != 0U ? P2_KEYPAD_PRESS : P2_KEYPAD_RELEASE,
+            (uint8_t)(i / KEYPAD_COLS), (uint8_t)(i % KEYPAD_COLS),
+        };
+        if (!SendFrame(P2_EVENT_KEYPAD, payload, sizeof(payload)))
+        {
+            return;
+        }
+        reported_keys ^= bit;
     }
 }
 
@@ -232,6 +277,7 @@ _Noreturn void App_Run(SystemClockSource clock_source)
     EncoderLogic_Init(&encoder, BSP_Encoder_Count(), P2_ENCODER_COUNTS_PER_DETENT,
                       P2_ENCODER_DIRECTION, last_serial_tick);
     last_encoder_sample = last_serial_tick;
+    Keypad_Init(last_serial_tick);
 
     BSP_LED_AllOff();
     BSP_LED_Set(leds_left_to_right[led_index], true);
@@ -250,8 +296,10 @@ _Noreturn void App_Run(SystemClockSource clock_source)
         {
             last_serial_tick = now;
             ProcessSerial(now, clock_source);
+            ProcessKeypad(now);
         }
         ProcessEncoder(now, &led_index);
         BSP_Buzzer_Process(now);
+        HMI_Process(now);
     }
 }

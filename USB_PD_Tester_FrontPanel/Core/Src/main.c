@@ -31,6 +31,7 @@
 #include "main.h"
 #include "system_clock.h"
 #include "lib/app/app.h"
+#include "lib/app/hmi.h"
 #include "lib/phy/bsp_board.h"
 #include "lib/phy/buzzer.h"
 #include "lib/phy/encoder.h"
@@ -70,7 +71,8 @@ int main(void)
         Error_Handler();
     }
 
-    if (!BSP_Buzzer_Init() || !BSP_Encoder_Init() || !TRANSPORT_UART1_Init())
+    if (!BSP_Buzzer_Init() || !BSP_Encoder_Init() || !TRANSPORT_UART1_Init() ||
+        !HMI_Init(HAL_GetTick()))
     {
         Error_Handler();
     }
